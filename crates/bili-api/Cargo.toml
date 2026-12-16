@@ -1,0 +1,29 @@
+[package]
+name = "bili-api"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+bili-core = { path = "../bili-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+url.workspace = true
+regex.workspace = true
+tracing.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+hex.workspace = true
+rand.workspace = true
+chrono.workspace = true
+digest = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+

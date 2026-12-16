@@ -1,0 +1,266 @@
+# BilidownRust
+
+B 站视频下载工具的**全新 Rust 重制版**（非原 Electron 项目修缮）。
+
+> 目标：行为兼容原版 Bilidown 的画质映射、命名变量、任务栈，同时修复其停更死因
+> （无 WBI 签名 / 不安全 Electron 架构 / 依赖作者私有服务器）。
+
+## 当前状态
+
+**M2 —— 附加内容与任务队列**（✅ 已完成并逐项真机验证）
+
+已完成的里程碑：
+
+**M0 —— 工程骨架 + WBI 签名 + 链接解析 Demo**（✅ 已完成并联网验证）
+
+- [x] Workspace 骨架（bili-core / bili-api / downloader / bili-cli）
+- [x] BV⇄av 互转（bigint 算法 + 位置交换 + 单元测试对照向量）
+- [x] WBI 签名（mixin key 重排 + MD5，单元测试固定向量）
+- [x] 文件命名引擎（兼容原版变量体系）
+- [x] API 客户端（nav / view / playurl，自动 WBI 签名）
+- [x] CLI Demo
+- [x] 编译验证（build 通过）+ 8 项单元测试全绿 + 真机联网验证（成功解析出 DASH 流）
+
+> 联网实测：`parse BV17x411w7KC` 成功刷新 WBI key、拉取视频信息、带签名调用 playurl，
+> 返回 3 条视频流（HEVC/AVC/AV1）+ 1 条音频流。**重制的技术地基已验证成立。**
+
+**M1 —— 单视频下载 MVP**（✅ 已完成并端到端验证）
+
+- [x] M1-a 纯 Rust 多线程分片下载 + 断点续传（8 项单测/集成测试全绿）
+- [x] M1-b 真机 CDN 验证：Range=206、防盗链头生效、单流实测 12MB/s
+- [x] M1-c ffmpeg 无损混流模块（`-c copy`，AVC→mp4 / HEVC·AV1→mkv）
+- [x] M1-d CLI `download` 命令串联视频流+音频流下载→混流→清理
+- [x] M1-e 端到端验证：`download BV17x411w7KC` 产出含 h264+aac 的 mp4（199s/6.9MB），ffprobe 双流确认，临时文件已清理
+
+**M2 —— 附加内容与任务队列**（✅ 已完成）
+
+- [x] M2-a 封面原图下载（去掉 `@672w_378h_1c.webp` 缩略图后缀）→ 实测 10755 字节
+- [x] M2-b 音频流 → MP3（libmp3lame `-q:a 0`）→ 实测 4.69MB / 188kbps / 44.1kHz
+- [x] M2-c XML 弹幕解析 + ASS 转换（14 条泳道防重叠，支持滚动/顶部/底部）
+      → 1200 条弹幕生成 139KB ASS，并用 ffmpeg 烧录进视频验证 libass 可解析
+- [x] M2-d CC 字幕 → SRT（`x/player/wbi/v2` 需 WBI + 登录 Cookie）
+- [x] M2-e `movie.nfo` 元数据（Kodi/Jellyfin 兼容，含日期/标签/UP主/分区）
+- [x] M2-f 任务队列：并发上限、暂停/恢复（断点续传）、失败重试、取消
+
+**M3 —— 登录与画质**（✅ 已完成并真机验证）
+- [x] M3-a 扫码登录：`passport` 生成 + 轮询，业务码 0/86101/86090/86038 映射；
+      Cookie 从**响应头 Set-Cookie** 提取（body 里没有）
+- [x] M3-b 配置持久化：原子写 + BOM 容错 + `BILIDOWN_CONFIG_DIR` 覆盖 + 不可写时回退
+- [x] M3-c 登录态识别：`bili-cli whoami` 显示 uid / 昵称 / 大会员状态，失效时明确提示
+- [x] M3-d 画质回退：请求 qn 不可用时按五级规则回退并打印「已回退到 N」
+- [x] M3-e 终端二维码渲染，并用 OpenCV 解码自证（`tools/verify_qr.py`）
+
+**M5 —— 文件与设置**（✅ 已完成并真机验证）
+- [x] M5-a 命名模板引擎：`%title%` `%season%` `%part%` `%index%` `%vqn%` `%aqn%`
+      `%upnn%` `%dd:YYYY%` `%pd%` 等 14 类变量，支持 `/` 生成子目录
+- [x] M5-b 非法字符与 Windows 保留名处理（`CON`/`NUL`/`COM1`…），按字符截断到 120
+      防超长路径；`..` 等危险段被丢弃，模板无法把文件写到归档目录之外
+- [x] M5-c 重名策略：`timestamp`（加 `_YYYYMMDD_HHMMSS`）或 `overwrite`
+- [x] M5-d 按类型自动选择默认模板（单视频 / 分P / 合集），`file_template` 留空即启用
+- [x] M5-e `--name` / `--folder` 临时覆盖 + `--dry-run` 预览（含"将创建 N 个文件夹"）
+- [x] M5-f `setting` 命令：列出 / 写入 / 查询 12 项配置，写前校验取值范围，
+      登录凭证（cookie/mid）不进白名单且不回显
+- [x] M5-g 附加内容开关（封面 / NFO / 弹幕）接入下载流程，单项失败不影响主视频
+- [x] M5-h 真机验证：预览与实际落盘一致（`馄饨皮茄总-苏打绿劝你别读博-1080P-192K-11.mp4`）；
+      同条目二次下载生成 `_20261215_093205.mp4` 且原文件保留；附加内容产出
+      207969 字节 JPEG（`FF D8` 魔数确认）+ 815 字节 NFO + 1200 条弹幕 ASS
+      → 6 项单测覆盖并发峰值、暂停恢复、进度实时可见等关键行为
+
+**M4 —— 类型与批量**（✅ 已完成并真机验证）
+- [x] M4-a 分P / 合集识别与多选：`--pages`、`--all`、区间与列表语法
+- [x] M4-b 批量并发下载（默认上限 20，`--all` 显式解除），失败隔离不拖垮整批
+- [x] M4-c 断点续传在批量场景下复用分片文件，重跑同一批不会重复下载
+- [x] M4-d `--dry-run` 可在批量模式预览全部待下载条目
+
+**M6 —— 工具与数据**（✅ 已完成并真机验证）
+- [x] M6-a `history`：下载记录（JSONL，按 `vid` 去重）（✅ 已完成）
+- [x] M6-b `export` / `import`：`.bilidownexport` XOR(54) 双向兼容，已用原版 JS 算法交叉验证
+- [x] M6-c `jointime`：入站时间查询（自己走 `member.bilibili.com`，他人走 `space/acc/info`）
+- [x] M6-d `conv` av⇄bv：bigint 算法，含对照向量单测
+- [x] M6-e `srt2txt`：SRT 字幕转纯文本（剥序号 / 时间轴 / ASS 覆盖码，容 BOM）
+- [x] M6-f `mix`：手动混流裸流文件，ffprobe 断言双流
+- [x] M6-g 下载记录自动写入：混流落盘后才记一笔，写失败不影响下载结果
+      → workspace 125 项测试全绿
+
+## 技术选型（已与用户确认）
+
+| 项目 | 选择 |
+| --- | --- |
+| GUI | Tauri 2 + Web 前端（Vue3/React，尚未开始） |
+| 下载引擎 | 两套都做：**默认纯 Rust 自研**，设置可切换 aria2c |
+| 首个里程碑 | M0：工程骨架 + WBI 签名 + 链接解析 Demo |
+| 混流工具 | ffmpeg（`winget install Gyan.FFmpeg`，需加入 PATH） |
+
+环境：Rust 1.96.1 / Windows MSVC。
+
+## 目录结构
+
+```
+BilidownRust/
+├── Cargo.toml               # workspace 根
+├── crates/
+│   ├── bili-core/           # 无 IO 的纯逻辑：bvid 转换、WBI 签名、命名、数据模型
+│   ├── bili-api/            # HTTP 客户端：nav/view/playurl，统一签名
+│   ├── downloader/          # 下载引擎（M0 为单连接骨架，M1 起分片+断点续传）
+│   ├── bili-content/        # 附加内容：封面 / 弹幕→ASS / CC字幕→SRT / NFO
+│   ├── bili-task/           # 任务队列：并发限制 + 暂停恢复 + 重试
+│   └── bili-cli/            # 命令行 Demo / 真机验证入口
+└── docs/
+```
+
+## 登录与画质
+
+```bash
+bili-cli login                  # 终端显示二维码，手机 B 站扫码
+bili-cli whoami                 # 查看当前登录用户 + 大会员状态
+bili-cli logout                 # 清除本地 Cookie（保留其它设置）
+
+bili-cli download BV1xx --qn 120 --codec hev1   # 指定 4K + HEVC
+bili-cli download BV1xx ./out                   # 输出到指定目录
+```
+
+画质 `--qn` 参考：`16`=360P / `32`=480P / `64`=720P / `80`=1080P /
+`116`=1080P60 / `120`=4K / `125`=HDR / `126`=杜比视界。
+
+> 请求的画质不可用时（如游客请求 4K），程序按五级回退规则自动降级，
+> 并明确打印「已回退到 N」，不会静默给出低画质。
+
+配置位置（按优先级）：`BILIDOWN_CONFIG_DIR` 环境变量 → 平台配置目录
+（Windows 为 `%APPDATA%\BilidownRust\config.json`）→ 程序同目录。
+配置写入不可用时自动回退到程序同目录，并告知实际落盘路径。
+
+## CLI 用法
+
+```bash
+# BV ⇄ av 转换
+bili-cli conv bv BV17x411w7KC     # => av170001
+bili-cli conv av 170001           # => BV17x411w7KC
+
+# 演示 WBI 签名（固定时间戳，可对照单元测试向量）
+bili-cli sign
+
+# 真实调用 B 站 API：解析链接 + WBI 签名 playurl
+bili-cli parse "https://www.bilibili.com/video/BV1xx411c7mD"
+
+# 探测 CDN 流信息（大小 / Range 支持）
+bili-cli probe BV17x411w7KC
+
+# 下载完整视频（视频流+音频流+混流），输出到指定目录
+bili-cli download BV17x411w7KC ./downloads
+
+# 附加内容（M2）
+bili-cli cover BV17x411w7KC ./downloads      # 封面原图
+bili-cli audio BV17x411w7KC ./downloads      # 音频 → MP3
+bili-cli danmaku BV17x411w7KC ./downloads    # XML 弹幕 → ASS 字幕
+bili-cli nfo BV17x411w7KC ./downloads        # movie.nfo 元数据
+bili-cli subtitle BV17x411w7KC ./downloads   # CC 字幕 → SRT（需 BILI_COOKIE）
+
+# 批量并发下载（任务队列，并发上限 3）
+bili-cli batch ./downloads BV17x411w7KC BV1xx411c7mD
+
+# 命名模板（M5）：命令行覆盖配置，先预览再下载
+bili-cli download BV13RCCzqEUX ./downloads --pages 1 \
+  --name "%upnn%-%title%-%vqn%-%aqn%-%index:00%" --folder "%upnn%/%season%"
+bili-cli download BV13RCCzqEUX ./downloads --pages 1 --dry-run   # 只预览文件名
+
+# 设置（M5）：无参列出全部；[键 值] 写入；[键] 查询
+bili-cli setting
+bili-cli setting file_template "%upnn%/%title%"
+bili-cli setting concurrency 4
+
+# 工具与数据（M6）
+bili-cli history                      # 最近 50 条下载记录
+bili-cli history --limit 10           # 只看最近 10 条
+bili-cli export out.bilidownexport    # 导出（不给路径则写到桌面，带时间戳）
+bili-cli import out.bilidownexport    # 导入原版 Bilidown 的导出文件
+bili-cli jointime                     # 查自己的入站时间（需登录）
+bili-cli jointime 486906719           # 查指定 UP 主
+bili-cli srt2txt demo.srt             # SRT 字幕转纯文本，默认同名 .txt
+bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-mixed.mp4
+```
+
+### 下载记录与数据兼容（M6）
+
+记录存为 `history.jsonl`（与 `config.json` 同目录），一行一条，按 `vid`（`{bvid}-{cid}`）去重。
+选择 JSONL 而非 SQLite 的理由：记录量级万条、顺序扫描够用，JSONL 是纯文本，用户能看能改，排障成本低。
+
+`export` 产出的文件**与原版 Bilidown 完全互通**：格式为 JSON 逐字符 XOR 54，
+兼容原版的 `导入导出` 功能。导入时会忽略原版的 `id` 字段，重新按 `vid` 去重。
+
+### 命名模板变量
+
+| 变量 | 含义 | 示例 |
+| --- | --- | --- |
+| `%title%` | 标题（合集下为单集名） | `【MV】保加利亚妖王AZIS视频合辑` |
+| `%season%` | 合集名（非合集回退为视频标题） | `不读博音乐节` |
+| `%part%` | 分P 名（仅分P 视频有值） | `Хоп` |
+| `%index%` | 序号（分P 号 / 合集第几集） | `3` |
+| `%index:00%` | 两位补零 | `03` |
+| `%index:01%` | 从 1 起算的两位序号 | `04` |
+| `%bv%` / `%cid%` / `%aid%` | 视频标识 | `BV17x411w7KC` |
+| `%upnn%` / `%uid%` | UP 主昵称 / UID | `馄饨皮茄总` |
+| `%vqn%` / `%aqn%` | 画质 / 音质 | `1080P` / `192K` |
+| `%vtype%` | 类型（单视频 / 分P / 合集） | `合集` |
+| `%dd%` / `%dd:YYYY-MM-DD%` | 当天日期（支持 `YYYY` `MM` `DD` `HHMMSS`） | `20261215` |
+| `%pd%` / `%pd:<格式>%` | 视频发布日期 | `2025-08-16` |
+
+模板里的 `/` 会变成子目录，`--folder` 控制归档根结构。
+`file_template` 留空表示按类型自动选择：
+单视频 `%title%`、分P `%title%_P%index:00%_%part%`、合集 `%season%_E%index:00%_%title%`。
+**下载前会先渲染真实文件名再探测流**，所以预览里的 `%vqn%` 与实际落盘一致。
+
+### 附加内容开关
+
+`setting save_cover 1` / `write_nfo 1` / `save_danmaku 1` 开启后，
+每次下载会在视频旁边产出同名 `.jpg` / `.nfo` / `.ass`。单项失败只警告，
+不影响已下好的视频。重名策略由 `setting on_conflict` 控制：
+`timestamp`（默认，加时间戳保留两份）或 `overwrite`。
+
+`parse` 会依次：刷新 WBI key → 拉取视频信息 → 带签名调用 playurl → 打印 DASH 音视频流列表。
+这是验证"重制可行性"的关键路径：**只要它能列出画质/音质流，整个项目的技术地基就成立**。
+
+## 构建
+
+```bash
+cargo build --workspace
+cargo test -p bili-core
+cargo test -p downloader     # 分片/断点续传/混流模块单测
+cargo test -p bili-content   # 封面/弹幕/字幕/NFO 单测
+cargo test -p bili-task      # 任务队列并发/暂停/重试单测
+```
+
+### 发布打包
+
+```powershell
+tools\package.ps1    # 产出 release\BilidownRust-v<版本>-windows-x64\ + .zip
+```
+
+脚本自动完成：release 编译 → 组装目录（`bili-cli.exe` + 自带 `ffmpeg.exe` + README）
+→ 压缩。ffmpeg 探测顺序与程序一致：`BILIDOWN_FFMPEG` 环境变量 → 项目根 `ffmpeg\`、
+`bin\` 子目录 → PATH → winget 目录。**发布包自带 ffmpeg 后用户无需任何安装**，
+解压即用；未找到 ffmpeg 时包仍会产出，但用户需自行安装（`winget install Gyan.FFmpeg`）。
+
+依赖：**ffmpeg**（用于 DASH 音视频流无损混流）。发布包自带 ffmpeg——把
+`ffmpeg.exe` 放在 `bili-cli.exe` 旁边（或其 `ffmpeg\`、`bin\` 子目录）即可，
+无需安装；没有自带时也可用系统安装的 ffmpeg。
+
+程序按以下顺序自动查找 ffmpeg，任一路径命中即可：
+
+1. 环境变量 `BILIDOWN_FFMPEG`（指向 `ffmpeg.exe`）
+2. 配置文件的 `ffmpeg_path`
+3. **程序同目录 / 同目录 `ffmpeg\` / `bin\` 子目录（自带 ffmpeg，优先于 PATH）**
+4. `PATH`
+5. winget 安装目录（`%LOCALAPPDATA%\Microsoft\WinGet\Packages\Gyan.FFmpeg_*`）
+   —— **注意 winget 装的 ffmpeg 默认不在 PATH 上，程序会主动扫描**
+6. `C:\Program Files\ffmpeg\bin\ffmpeg.exe` 等传统位置
+7. 非 Windows：`/usr/local/bin`、`/usr/bin`、`/opt/homebrew/bin`
+
+没有自带 ffmpeg 时的安装方式：`winget install Gyan.FFmpeg`（Windows）。
+
+> 未安装 ffmpeg 时程序**不会丢弃已下载的数据**：会保留 `.video.m4s` / `.audio.m4s`
+> 并提示手动混流命令（`ffmpeg -i 视频 -i 音频 -c copy 输出.mp4`）。
+
+## 参考
+
+- 原项目解析与完整重制策划案：../Bilidown-Rust重制策划案.md
+- WBI 签名说明：docs/WBI.md

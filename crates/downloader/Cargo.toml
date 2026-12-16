@@ -1,0 +1,17 @@
+[package]
+name = "downloader"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+bili-core = { path = "../bili-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util = "0.3"
+tracing.workspace = true
+rand = "0.9"

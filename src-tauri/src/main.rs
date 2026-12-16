@@ -1,0 +1,627 @@
+// Bilidown Rust GUI 后端（Tauri 2）
+//
+// 命令一览：
+// - 解析/下载：parse_video / download_start / dl_list / dl_pause / dl_resume / dl_cancel / dl_retry
+// - 账号：login_generate / login_poll / whoami / logout
+// - 设置：get_settings / set_setting
+// - 历史：history_list / history_export / history_import / open_path
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod download;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bili_api::{BiliClient, LoginClient, PollState};
+use bili_core::naming::NamingContext;
+use bili_core::{Config, DownloadKind};
+use bili_store::History;
+use serde::Serialize;
+
+use download::{default_stem_template, out_root, DownloadManager, GuiJob};
+
+// ---------- 解析 ----------
+
+/// 解析结果：结构化给前端渲染。
+///
+/// `items` 是统一后的下载计划（单视频 / 分P / 合集都归一成条目列表，
+/// 合集会通过分页接口拉全集），前端勾选后逐条提交 `download_start`。
+#[derive(Debug, Serialize)]
+pub struct ParseResult {
+    pub bvid: String,
+    pub title: String,
+    pub up_name: String,
+    pub up_uid: u64,
+    pub duration: u64,
+    pub cover_url: String,
+    pub pubdate: i64,
+    pub kind_label: String,
+    pub season_title: String,
+    /// 合集声明的总集数（非合集为 null）。
+    pub declared_total: Option<usize>,
+    /// 合集预览是否被服务端截断。
+    pub truncated: bool,
+    pub items: Vec<PlanDto>,
+    /// 当前账号可选的画质列表（降序）。
+    pub qualities: Vec<QualityDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlanDto {
+    pub index: usize,
+    pub bvid: String,
+    pub cid: u64,
+    pub title: String,
+    pub duration: u64,
+    pub page: Option<u32>,
+    pub episode: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QualityDto {
+    pub qn: i64,
+    pub label: String,
+    pub short: String,
+}
+
+#[tauri::command]
+async fn parse_video(bv: String) -> Result<ParseResult, String> {
+    parse_video_impl(&bv).await.map_err(|e| format!("{e:#}"))
+}
+
+async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
+    let bvid = bili_api::extract_bvid(bv).ok_or_else(|| anyhow::anyhow!("未能在输入中找到 BV 号"))?;
+    let (cfg, _) = Config::load_robust().unwrap_or_default();
+    let mut client = BiliClient::new_with_fingerprint().await?;
+    if cfg.is_logged_in() {
+        client.set_cookie(cfg.cookie.clone());
+        // 刷新会员状态：决定 playurl 能不能拿到 4K/HDR/杜比
+        if let Ok(Some(_nav)) = client.get_nav().await {
+            // nav 成功即已同步 is_vip
+        }
+    }
+    client.refresh_wbi_keys().await?;
+    let info = client.get_video_info(&bvid).await?;
+
+    // 下载计划：分P 优先，其次合集（分页拉全集），否则单视频（与 CLI/plan.rs 契约一致）
+    let episodes = if info.pages.len() > 1 {
+        None
+    } else {
+        match info.season.as_ref() {
+            Some(s) => match client.get_season_archives(s.mid, s.id).await {
+                Ok(list) if !list.is_empty() => Some(list),
+                _ => None,
+            },
+            None => None,
+        }
+    };
+    let plan = bili_core::plan::build(&info, episodes.as_deref(), bili_core::Selection::All);
+
+    // 画质列表：用当前视频的 playurl 近似整部可选画质（未登录时服务端只给到 1080P）
+    let play = client.get_playurl(&info.bvid, info.cid).await?;
+    let qualities = play
+        .available_qualities()
+        .into_iter()
+        .map(|qn| {
+            let q = bili_core::VideoQuality::from_qn(qn);
+            QualityDto {
+                qn,
+                label: q.label().to_string(),
+                short: q.short_label().to_string(),
+            }
+        })
+        .collect();
+
+    Ok(ParseResult {
+        season_title: info
+            .season
+            .as_ref()
+            .map(|s| s.title.clone())
+            .unwrap_or_default(),
+        bvid: info.bvid.clone(),
+        title: info.title.clone(),
+        up_name: info.up_name.clone(),
+        up_uid: info.up_uid,
+        duration: info.duration,
+        cover_url: info.cover_url.clone(),
+        pubdate: info.pubdate,
+        kind_label: plan.kind.label().to_string(),
+        declared_total: plan.declared_total,
+        truncated: plan.is_truncated(),
+        items: plan
+            .items
+            .iter()
+            .map(|it| PlanDto {
+                index: it.index,
+                bvid: it.bvid.clone(),
+                cid: it.cid,
+                title: it.title.clone(),
+                duration: it.duration,
+                page: it.page,
+                episode: it.episode,
+            })
+            .collect(),
+        qualities,
+    })
+}
+
+// ---------- 下载 ----------
+
+/// 提交下载：一条计划项一个任务。
+///
+/// 命名上下文的取值语义与 CLI `naming_ctx` 一致：
+/// - `%title%`：单视频/分P = 视频总标题；合集 = 单集名；
+/// - `%part%`：仅分P有值；`%season%`：合集名（否则退回视频标题）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn download_start(
+    state: tauri::State<'_, Arc<DownloadManager>>,
+    bvid: String,
+    cid: u64,
+    index: usize,
+    kind: String,
+    video_title: String,
+    season_title: String,
+    item_title: String,
+    up_name: String,
+    up_uid: u64,
+    cover_url: String,
+    pubdate: i64,
+    prefer_qn: i64,
+    prefer_codec: String,
+) -> Result<u64, String> {
+    let kind = match kind.as_str() {
+        "multipart" => DownloadKind::MultiPart,
+        "collection" => DownloadKind::Collection,
+        _ => DownloadKind::Single,
+    };
+    let (cfg, _) = Config::load_robust().unwrap_or_default();
+    let qn = if prefer_qn != 0 { prefer_qn } else { cfg.prefer_qn };
+    let codec = if !prefer_codec.is_empty() {
+        prefer_codec
+    } else {
+        cfg.prefer_codec.clone()
+    };
+
+    let season = if season_title.trim().is_empty() {
+        video_title.clone()
+    } else {
+        season_title
+    };
+    let ctx_title = match kind {
+        DownloadKind::Collection => {
+            if item_title.trim().is_empty() {
+                format!("{}_E{index:02}", season)
+            } else {
+                item_title.clone()
+            }
+        }
+        _ => video_title.clone(),
+    };
+    let ctx = NamingContext {
+        title: ctx_title.clone(),
+        season,
+        upnn: up_name,
+        uid: up_uid,
+        bv: bvid.clone(),
+        cid,
+        index,
+        vqn: String::new(),
+        aqn: String::new(),
+        vtype: kind.label().to_string(),
+        part: if kind == DownloadKind::MultiPart {
+            item_title
+        } else {
+            String::new()
+        },
+        pubdate: Some(pubdate),
+    };
+    // 模板：配置为空 = 按类型自动（与 CLI item_style 一致）
+    let template = if cfg.file_template.trim().is_empty() {
+        default_stem_template(kind).to_string()
+    } else {
+        cfg.file_template.clone()
+    };
+    let job = GuiJob {
+        bvid,
+        cid,
+        ctx,
+        template,
+        folder: cfg.folder_template.clone(),
+        base_dir: out_root(),
+        prefer_qn: qn,
+        prefer_codec: codec,
+        on_conflict: cfg.on_conflict.clone(),
+        cover_url,
+    };
+    let display_title = match kind {
+        DownloadKind::MultiPart => format!("{ctx_title} P{index:02}"),
+        _ => ctx_title,
+    };
+    state.submit(job, display_title).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn dl_list(state: tauri::State<'_, Arc<DownloadManager>>) -> Vec<download::TaskDto> {
+    state.snapshot()
+}
+
+#[tauri::command]
+fn dl_cancel(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
+    state.cancel(id)
+}
+
+#[tauri::command]
+fn dl_pause(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
+    state.pause(id)
+}
+
+#[tauri::command]
+fn dl_resume(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
+    state.resume(id)
+}
+
+#[tauri::command]
+fn dl_retry(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
+    state.retry(id)
+}
+
+// ---------- 账号 ----------
+
+#[derive(Debug, Serialize)]
+pub struct QrDto {
+    /// 轮询用 key。
+    pub key: String,
+    /// 二维码 SVG（前端 v-html 直接渲染）。
+    pub svg: String,
+}
+
+/// 生成登录二维码：passport generate + 本地渲染成 SVG。
+#[tauri::command]
+async fn login_generate() -> Result<QrDto, String> {
+    let login = LoginClient::new().map_err(|e| format!("{e:#}"))?;
+    let qr = login.generate().await.map_err(|e| format!("{e:#}"))?;
+    let code = qrcode::QrCode::new(qr.url.as_bytes())
+        .map_err(|e| format!("二维码编码失败: {e}"))?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .module_dimensions(8, 8)
+        .build();
+    Ok(QrDto {
+        key: qr.qrcode_key,
+        svg,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoginPollDto {
+    /// waiting / scanned / success / expired
+    pub state: String,
+    pub uid: u64,
+    pub uname: String,
+    pub is_vip: bool,
+}
+
+/// 轮询一次登录状态；成功时把 Cookie 写入本地配置。
+#[tauri::command]
+async fn login_poll(key: String) -> Result<LoginPollDto, String> {
+    let login = LoginClient::new().map_err(|e| format!("{e:#}"))?;
+    let st = login.poll_once(&key).await.map_err(|e| format!("{e:#}"))?;
+    match st {
+        PollState::Success { cookie, mid } => {
+            let mut cfg = Config::load_robust().map_err(|e| format!("{e:#}"))?.0;
+            cfg.set_login(&cookie, mid);
+            cfg.save_robust().map_err(|e| format!("{e:#}"))?;
+            // 顺手校验一次并拿昵称（失败不影响登录结果）
+            let mut client = BiliClient::new().map_err(|e| format!("{e:#}"))?;
+            client.set_cookie(&cookie);
+            let (uname, is_vip) = client
+                .get_nav()
+                .await
+                .ok()
+                .flatten()
+                .map(|n| (n.uname, n.is_vip))
+                .unwrap_or_default();
+            Ok(LoginPollDto {
+                state: "success".into(),
+                uid: mid,
+                uname,
+                is_vip,
+            })
+        }
+        PollState::Waiting => Ok(LoginPollDto {
+            state: "waiting".into(),
+            uid: 0,
+            uname: String::new(),
+            is_vip: false,
+        }),
+        PollState::Scanned => Ok(LoginPollDto {
+            state: "scanned".into(),
+            uid: 0,
+            uname: String::new(),
+            is_vip: false,
+        }),
+        PollState::Expired => Ok(LoginPollDto {
+            state: "expired".into(),
+            uid: 0,
+            uname: String::new(),
+            is_vip: false,
+        }),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeDto {
+    pub logged_in: bool,
+    pub uid: u64,
+    pub uname: String,
+    pub is_vip: bool,
+    pub level: i64,
+}
+
+/// 当前登录状态（nav 校验，能发现 Cookie 已失效）。
+#[tauri::command]
+async fn whoami() -> Result<MeDto, String> {
+    let (cfg, _) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    if !cfg.is_logged_in() {
+        return Ok(MeDto {
+            logged_in: false,
+            uid: 0,
+            uname: String::new(),
+            is_vip: false,
+            level: 0,
+        });
+    }
+    let mut client = BiliClient::new().map_err(|e| format!("{e:#}"))?;
+    client.set_cookie(cfg.cookie.clone());
+    match client.get_nav().await.map_err(|e| format!("{e:#}"))? {
+        Some(nav) => Ok(MeDto {
+            logged_in: true,
+            uid: nav.mid,
+            uname: nav.uname,
+            is_vip: nav.is_vip,
+            level: nav.level,
+        }),
+        // Cookie 存在但已失效：视为未登录，由前端引导重新扫码
+        None => Ok(MeDto {
+            logged_in: false,
+            uid: 0,
+            uname: String::new(),
+            is_vip: false,
+            level: 0,
+        }),
+    }
+}
+
+/// 退出登录：清除本地 Cookie（保留其它设置）。
+#[tauri::command]
+fn logout() -> Result<(), String> {
+    let (mut cfg, path) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    cfg.clear_login();
+    cfg.save_to(&path).map_err(|e| format!("{e:#}"))?;
+    Ok(())
+}
+
+// ---------- 设置 ----------
+
+#[derive(Debug, Serialize)]
+pub struct SettingItem {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SettingsDto {
+    pub config_path: String,
+    pub logged_in: bool,
+    pub uid: u64,
+    pub items: Vec<SettingItem>,
+}
+
+#[tauri::command]
+fn get_settings() -> Result<SettingsDto, String> {
+    let (cfg, path) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    Ok(SettingsDto {
+        config_path: path.display().to_string(),
+        logged_in: cfg.is_logged_in(),
+        uid: cfg.mid,
+        items: cfg
+            .list_settings()
+            .into_iter()
+            .map(|(k, v)| SettingItem {
+                key: k.to_string(),
+                value: v,
+            })
+            .collect(),
+    })
+}
+
+/// 设置单项（白名单校验在 Config::set_setting）。
+#[tauri::command]
+fn set_setting(key: String, value: String) -> Result<(), String> {
+    let (mut cfg, path) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    if !cfg.set_setting(&key, &value) {
+        return Err(format!("无法设置 {key}={value}：键不存在或值非法"));
+    }
+    cfg.save_to(&path).map_err(|e| format!("{e:#}"))?;
+    Ok(())
+}
+
+// ---------- 历史 ----------
+
+#[derive(Debug, Serialize)]
+pub struct RecordDto {
+    pub uid: String,
+    pub upname: String,
+    pub title: String,
+    pub pic: String,
+    pub bv: String,
+    pub path: String,
+    pub down_date: String,
+    pub vid: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryListDto {
+    pub total: usize,
+    pub path: String,
+    /// 最新在前的记录列表。
+    pub records: Vec<RecordDto>,
+}
+
+#[tauri::command]
+fn history_list(limit: Option<usize>) -> Result<HistoryListDto, String> {
+    let h = History::load().map_err(|e| format!("{e:#}"))?;
+    let total = h.records.len();
+    let limit = limit.unwrap_or(200).min(total.max(1));
+    let start = total.saturating_sub(limit);
+    let records = h.records[start..]
+        .iter()
+        .rev()
+        .map(|r| RecordDto {
+            uid: r.uid.clone(),
+            upname: r.upname.clone(),
+            title: r.title.clone(),
+            pic: r.pic.clone(),
+            bv: r.bv.clone(),
+            path: r.path.clone(),
+            down_date: r.down_date.clone(),
+            vid: r.vid.clone(),
+        })
+        .collect();
+    Ok(HistoryListDto {
+        total,
+        path: h.path().display().to_string(),
+        records,
+    })
+}
+
+/// 桌面目录：优先 OneDrive 重定向，其次用户目录 Desktop（与 CLI desktop_dir 一致）。
+fn desktop_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    for candidate in [home.join("OneDrive").join("Desktop"), home.join("Desktop")] {
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    home.join("Desktop")
+}
+
+/// 导出下载记录为原版兼容的 `.bilidownexport`；默认写到桌面。
+/// 返回实际写入路径。
+#[tauri::command]
+fn history_export(dest: Option<String>) -> Result<String, String> {
+    let h = History::load().map_err(|e| format!("{e:#}"))?;
+    if h.records.is_empty() {
+        return Err("没有可导出的记录（历史为空）".into());
+    }
+    let dest = match dest {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => {
+            let ts = chrono::Local::now().format("%Y-%m-%d %H%M%S");
+            desktop_dir().join(format!("bilidown_export_{ts}.bilidownexport"))
+        }
+    };
+    let text = bili_store::export_bilidown(&h.records).map_err(|e| format!("{e:#}"))?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&dest, text.as_bytes())
+        .map_err(|e| format!("写入失败（{}）: {e}", dest.display()))?;
+    Ok(dest.display().to_string())
+}
+
+/// 导入原版 `.bilidownexport`（按 vid 去重），返回新增条数。
+#[tauri::command]
+fn history_import(path: String) -> Result<usize, String> {
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取文件失败（{path}）: {e}"))?;
+    let incoming = bili_store::import_bilidown(&text).map_err(|e| format!("{e:#}"))?;
+    let mut h = History::load().map_err(|e| format!("{e:#}"))?;
+    h.merge(incoming).map_err(|e| format!("{e:#}"))
+}
+
+/// 用资源管理器打开路径（文件则打开所在目录）。
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let target = if p.is_file() {
+        p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
+    } else {
+        p
+    };
+    if !target.exists() {
+        return Err(format!("路径不存在: {}", target.display()));
+    }
+    std::process::Command::new("explorer")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| format!("打开失败: {e}"))?;
+    Ok(())
+}
+
+fn main() {
+    let mgr = Arc::new(DownloadManager::new());
+    tauri::Builder::default()
+        .manage(mgr.clone())
+        .invoke_handler(tauri::generate_handler![
+            parse_video,
+            download_start,
+            dl_list,
+            dl_pause,
+            dl_resume,
+            dl_cancel,
+            dl_retry,
+            login_generate,
+            login_poll,
+            whoami,
+            logout,
+            get_settings,
+            set_setting,
+            history_list,
+            history_export,
+            history_import,
+            open_path
+        ])
+        .setup(move |app| {
+            // WebView2 user data folder 显式放在 exe 旁：
+            // 某些环境（受限 ACL/策略）下 %LOCALAPPDATA% 里的 user data dir 会让
+            // WebView2 browser 子进程创建失败（E_UNEXPECTED / os error 5）。
+            // exe 旁目录已验证可靠，且便携软件本就不该污染 AppData。
+            use tauri::WebviewWindowBuilder;
+            let exe_dir = std::env::current_exe()
+                .expect("locate exe")
+                .parent()
+                .expect("exe parent")
+                .to_path_buf();
+            let data_dir = exe_dir.join(".WebView2");
+            std::fs::create_dir_all(&data_dir)?;
+            let win = WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+                .title("Bilidown Rust")
+                .inner_size(960.0, 720.0)
+                .resizable(true)
+                .center()
+                .data_directory(data_dir)
+                .additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+                )
+                .build()?;
+            let _ = win;
+
+            // 进度推送：快照有变化就推 `dl-snap`（含终态收尾那次）
+            let handle = app.handle().clone();
+            let mgr2 = mgr.clone();
+            tauri::async_runtime::spawn(async move {
+                download::poll_loop(mgr2, move |snaps| {
+                    let _ = tauri::Emitter::emit(&handle, "dl-snap", &snaps);
+                })
+                .await;
+            });
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

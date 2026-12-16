@@ -1,0 +1,31 @@
+[package]
+name = "bilidown-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Bilidown Rust GUI (Tauri 2)"
+default-run = "bilidown-gui"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["fs", "time", "macros", "rt-multi-thread"] }
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Com", "Win32_Foundation"] }
+bili-api = { path = "../crates/bili-api" }
+bili-core = { path = "../crates/bili-core" }
+bili-task = { path = "../crates/bili-task" }
+bili-store = { path = "../crates/bili-store" }
+bili-content = { path = "../crates/bili-content" }
+downloader = { path = "../crates/downloader" }
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
+chrono.workspace = true
+tracing.workspace = true
+
+[[bin]]
+name = "bilidown-gui"
+path = "src/main.rs"
