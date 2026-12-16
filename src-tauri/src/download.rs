@@ -151,26 +151,42 @@ impl DownloadManager {
         self.queue.retry(id)
     }
 
-    pub fn has_active(&self) -> bool {
-        self.queue
-            .snapshot()
-            .iter()
-            .any(|t| !t.state.is_terminal() || t.auto_retries_pending > 0)
+    /// 等待任意任务状态/进度变化（事件驱动推送用）。
+    ///
+    /// 透传 `TaskQueue::changed()`：Reporter 上报进度、状态迁移、
+    /// 提交/取消等都会唤醒等待者。与 500ms 心跳配合使用。
+    pub async fn changed(&self) {
+        self.queue.changed().await;
     }
 }
 
-/// 轮询循环：活跃任务每 300ms 推一次快照；空闲期降为每 2s 一次。
+/// 进度推送循环（事件驱动 + 心跳兜底）。
 ///
-/// 不能只在 has_active 时推：任务可能几秒内完成转终态，之后若不再推送，
-/// 前端就永远停在「暂无下载任务」。快照极小，空闲期低频推送开销可忽略。
+/// 旧实现是纯定时器（活跃 300ms / 空闲 2s 轮询），有两大缺陷：
+/// 1. 任务完成的瞬间 `has_active` 变 false，终态快照最迟 2s 后才推到前端 ——
+///    用户看到进度条停住不动，切走再切回（watch(tab) 立即拉取）才发现已完成；
+/// 2. 300ms 定时采样可能跳过中间进度。
+///
+/// 新实现：`select!` 等待队列的 `changed()` 通知（进度上报 200ms 一次、
+/// 状态迁移、提交/取消都会触发）+ 500ms 心跳兜底（防 notify_waiters
+/// 与等待竞争造成的漏唤醒），快照与上次相同则不推送（省 IPC）。
+/// 终态收尾由队列的 emit 触发通知，必然在毫秒级送达。
 pub async fn poll_loop<E>(mgr: Arc<DownloadManager>, mut emit: E)
 where
     E: FnMut(Vec<TaskDto>) + Send + 'static,
 {
+    let mut last: Option<Vec<u8>> = None;
     loop {
-        emit(mgr.snapshot());
-        let interval = if mgr.has_active() { 300 } else { 2000 };
-        tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+        let snap = mgr.snapshot();
+        let encoded = serde_json::to_vec(&snap).unwrap_or_default();
+        if last.as_deref() != Some(encoded.as_slice()) {
+            emit(snap);
+            last = Some(encoded);
+        }
+        tokio::select! {
+            () = mgr.changed() => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
     }
 }
 
