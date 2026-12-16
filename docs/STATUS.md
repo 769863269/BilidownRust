@@ -17,10 +17,15 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ### GUI（Vue3 + Tauri 2 WebView2）
 - 下载页：粘贴 BV/链接 → 解析卡片（标题/UP/封面/时长）→ 分P/合集列表 → 画质选择（1080P/720P/…按登录态）→ 下载
-- 任务页：实时进度（Rust poll_loop 每 300ms 推 dl-snap 事件）
+- 任务页：实时进度（Rust poll_loop 事件驱动推 dl-snap，终态毫秒级送达）
 - 账号页：扫码登录 / 登录态显示 / 退出
 - 设置页：配置项查看与修改
 - 已下载页：历史列表 + 导出/导入 + 打开目录
+- **组件化（v0.1.2）**：App.vue 只留外壳（顶栏 tab + 全局样式 + 通知条）；页面逻辑拆分到
+  `gui/src/components/`（DownloadPage / TasksPage / LoginPage / SettingsPage / HistoryPage），
+  共享类型在 `gui/src/types.ts`，工具与全局任务状态在 `gui/src/shared.ts`；
+  子页通过 defineExpose 暴露刷新函数，App 在 switchTab 时按需调用。
+  vue-tsc + vite build 全绿（86.97 kB js / 5.27 kB css）。
 
 ### 打包（tools/package.ps1）
 - release\BilidownRust-v0.1.0-windows-x64\：bilidown-gui.exe 14.3MB + bili-cli.exe 8.5MB + ffmpeg.exe 220MB + README

@@ -1,0 +1,90 @@
+<script setup lang="ts">
+// 账号页：扫码登录 / 当前账号 / 退出
+
+import { onUnmounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import type { LoginPollDto, MeDto, QrDto } from "../types";
+import { notify } from "../shared";
+
+const qr = ref<QrDto | null>(null);
+const loginState = ref<"idle" | "waiting" | "scanned" | "success" | "expired">("idle");
+const me = ref<MeDto | null>(null);
+let pollTimer: number | null = null;
+
+async function refreshMe() {
+  try { me.value = await invoke<MeDto>("whoami"); } catch (e) { notify(String(e)); }
+}
+
+async function startLogin() {
+  stopPoll();
+  loginState.value = "waiting";
+  qr.value = null;
+  try {
+    qr.value = await invoke<QrDto>("login_generate");
+    const poll = async () => {
+      if (!qr.value) return;
+      try {
+        const st = await invoke<LoginPollDto>("login_poll", { key: qr.value.key });
+        if (st.state === "success") {
+          loginState.value = "success";
+          stopPoll();
+          await refreshMe();
+          notify(`欢迎，${st.uname}${st.is_vip ? "（大会员）" : ""}`, true);
+        } else if (st.state === "expired") {
+          loginState.value = "expired";
+          stopPoll();
+        } else {
+          loginState.value = st.state === "scanned" ? "scanned" : "waiting";
+          pollTimer = window.setTimeout(poll, 2000);
+        }
+      } catch (e) {
+        notify(String(e));
+        stopPoll();
+      }
+    };
+    poll();
+  } catch (e) {
+    loginState.value = "idle";
+    notify(String(e));
+  }
+}
+function stopPoll() {
+  if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+}
+onUnmounted(stopPoll);
+
+async function logout() {
+  try {
+    await invoke("logout");
+    await refreshMe();
+    notify("已退出登录", true);
+  } catch (e) { notify(String(e)); }
+}
+
+defineExpose({ refreshMe });
+</script>
+
+<template>
+  <section>
+    <div v-if="me?.logged_in" class="card">
+      <h2>当前账号</h2>
+      <p class="me-line">
+        {{ me.uname }} <span class="dim">(UID {{ me.uid }})</span>
+        <span v-if="me.is_vip" class="vip">大会员</span>
+        <span class="dim">Lv{{ me.level }}</span>
+      </p>
+      <button class="danger" @click="logout">退出登录</button>
+    </div>
+    <div v-else class="card">
+      <h2>扫码登录</h2>
+      <p class="sub">登录后可下载 1080P 及以上画质、完整合集列表</p>
+      <div v-if="qr" class="qr-box" v-html="qr.svg" />
+      <p v-if="loginState === 'scanned'" class="ok-line">已在手机上确认，等待网页端…</p>
+      <p v-else-if="loginState === 'waiting'">请用 B 站 App 扫描二维码</p>
+      <p v-else-if="loginState === 'expired'" class="error">二维码已过期，请重新获取</p>
+      <button class="primary" @click="startLogin">
+        {{ loginState === "expired" ? "重新获取二维码" : qr ? "刷新二维码" : "生成二维码" }}
+      </button>
+    </div>
+  </section>
+</template>
