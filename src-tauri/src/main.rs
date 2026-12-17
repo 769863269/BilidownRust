@@ -562,6 +562,14 @@ fn open_path(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 前端挂载完成后调用：显示主窗口。
+/// 窗口创建时是隐藏的（visible(false)），避免 WebView2 初始化期间用户看到
+/// 空白窗口；等 Vue 挂载完成、界面可渲染后再显示，消除启动白屏。
+#[tauri::command]
+fn ui_ready(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.show().map_err(|e| e.to_string())
+}
+
 fn main() {
     let mgr = Arc::new(DownloadManager::new());
     tauri::Builder::default()
@@ -583,7 +591,8 @@ fn main() {
             history_list,
             history_export,
             history_import,
-            open_path
+            open_path,
+            ui_ready
         ])
         .setup(move |app| {
             // WebView2 user data folder 显式放在 exe 旁：
@@ -603,12 +612,21 @@ fn main() {
                 .inner_size(960.0, 720.0)
                 .resizable(true)
                 .center()
+                .visible(false)
                 .data_directory(data_dir)
                 .additional_browser_args(
                     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
                 )
                 .build()?;
-            let _ = win;
+            // 窗口显示时机：由前端挂载完成后调用 ui_ready 命令显示（消除启动白屏）。
+            // 兜底：10 秒内未收到通知（例如前端异常）也强制显示，避免窗口永不出现。
+            let win_fallback = win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if !win_fallback.is_visible().unwrap_or(true) {
+                    let _ = win_fallback.show();
+                }
+            });
 
             // 进度推送：快照有变化就推 `dl-snap`（含终态收尾那次）
             let handle = app.handle().clone();

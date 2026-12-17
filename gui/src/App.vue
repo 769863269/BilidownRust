@@ -29,6 +29,8 @@ function switchTab(t: TabKey) {
 
 onMounted(async () => {
   try { await setupTasks(); } catch (e) { notify(String(e)); }
+  // 初始化完成后再让后端显示窗口（后端创建窗口时是隐藏的，避免 WebView2 加载期间的白屏）
+  try { await invoke("ui_ready"); } catch { /* 忽略 */ }
 });
 
 // 兜底：切到任务页时立即拉一次快照。
