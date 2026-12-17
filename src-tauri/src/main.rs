@@ -256,14 +256,23 @@ fn dl_pause(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
     state.pause(id)
 }
 
+// 注意：resume/retry 内部会 tokio::spawn 重新排队，必须是 async 命令
+// （运行在 Tauri 的 tokio runtime 上下文）；同步命令跑在主线程，
+// tokio::spawn 会 panic "there is no reactor running" 并跨 FFI abort 整个程序。
 #[tauri::command]
-fn dl_resume(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
-    state.resume(id)
+async fn dl_resume(
+    state: tauri::State<'_, Arc<DownloadManager>>,
+    id: u64,
+) -> Result<bool, String> {
+    Ok(state.resume(id))
 }
 
 #[tauri::command]
-fn dl_retry(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
-    state.retry(id)
+async fn dl_retry(
+    state: tauri::State<'_, Arc<DownloadManager>>,
+    id: u64,
+) -> Result<bool, String> {
+    Ok(state.retry(id))
 }
 
 // ---------- 账号 ----------

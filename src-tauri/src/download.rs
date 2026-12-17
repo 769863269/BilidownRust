@@ -286,17 +286,31 @@ async fn run_gui_download(
     let (cfg, _) = Config::load_robust().unwrap_or_default();
     if cfg.is_logged_in() {
         client.set_cookie(cfg.cookie.clone());
+        // 刷新会员状态：与解析一致，决定 playurl 能否拿到 4K/HDR/杜比
+        if let Ok(Some(_nav)) = client.get_nav().await {}
+    }
+    client.refresh_wbi_keys().await?;
+
+    // 合集条目来自 seasons_archives_list 接口，该接口不返回 cid（解析阶段恒为 0），
+    // 下载时按 bvid 补拉一次 view 拿到真实 cid（与 CLI 的 cid==0 兜底逻辑一致）。
+    let real_cid = if *cid == 0 {
+        client.get_video_info(bvid).await?.cid
+    } else {
+        *cid
+    };
+    if real_cid == 0 {
+        anyhow::bail!("{bvid}: 无法获取视频 cid");
     }
 
     let style = NameStyle {
         template: template.clone(),
         folder: folder.clone(),
         base_dir: base_dir.clone(),
-        ctx: ctx.clone(),
+        ctx: NamingContext { cid: real_cid, ..ctx.clone() },
     };
 
     reporter.set_stage(Stage::Queued);
-    let play = client.get_playurl(bvid, *cid).await?;
+    let play = client.get_playurl(bvid, real_cid).await?;
     let video = play
         .select_video(*prefer_qn, prefer_codec)
         .ok_or_else(|| anyhow::anyhow!("{bvid}: 没有可用的视频流"))?
@@ -319,8 +333,8 @@ async fn run_gui_download(
 
     // 临时文件放输出根目录：中途失败不在归档文件夹留垃圾
     tokio::fs::create_dir_all(base_dir).await?;
-    let tmp_video = base_dir.join(format!(".bili-{bvid}-{cid}-video.m4s"));
-    let tmp_audio = base_dir.join(format!(".bili-{bvid}-{cid}-audio.m4s"));
+    let tmp_video = base_dir.join(format!(".bili-{bvid}-{real_cid}-video.m4s"));
+    let tmp_audio = base_dir.join(format!(".bili-{bvid}-{real_cid}-audio.m4s"));
 
     let dl = Downloader::new()?;
     let (video_url, v_total) = pick_reachable(&dl, &video, &tmp_video).await?;
@@ -443,7 +457,7 @@ async fn run_gui_download(
 
     // 写下载记录。晚于落盘：中途失败的任务不进「已下载」列表；
     // 写失败只警告——视频已在磁盘上
-    let vid = format!("{bvid}-{cid}");
+    let vid = format!("{bvid}-{real_cid}");
     let rec = DownloadedRecord::new(
         ctx.uid,
         &ctx.upnn,
