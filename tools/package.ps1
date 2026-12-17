@@ -41,6 +41,12 @@ Copy-Item "target\$Profile\bili-cli.exe" $pkgDir
 # GUI：Tauri 产物名 bilidown-gui.exe；dist 资源已用 tauri-build 的 include 嵌入，
 # 但 WebView2Loader.dll 需随包分发（GUI 启动依赖）
 Copy-Item "target\$Profile\bilidown-gui.exe" $pkgDir
+# 若构建目录（沙箱/下载区）带 Low 完整性标签，exe 会继承它，导致无法与
+# Medium 级别的 explorer/Shell 通信（表现为「打开目录」无反应）。显式设回 Medium。
+$guiExeForLabel = Join-Path $pkgDir "bilidown-gui.exe"
+if (Test-Path $guiExeForLabel) {
+    icacls $guiExeForLabel /setintegritylevel Medium | Out-Null
+}
 foreach ($dll in @("WebView2Loader.dll")) {
     $dllPath = "target\$Profile\$dll"
     if (Test-Path $dllPath) { Copy-Item $dllPath $pkgDir }

@@ -23,7 +23,7 @@ serde_json = "1"
 anyhow = "1"
 tokio = { version = "1", features = ["fs", "time", "macros", "rt-multi-thread"] }
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Com", "Win32_Foundation", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Com", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Security"] }
 bili-api = { path = "../crates/bili-api" }
 bili-core = { path = "../crates/bili-core" }
 bili-task = { path = "../crates/bili-task" }

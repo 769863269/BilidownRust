@@ -67,7 +67,7 @@ export async function taskAct(id: number, cmd: string): Promise<boolean> {
     const done = await invoke<boolean>(cmd, { id });
     if (!done) notify("操作未生效（任务可能已结束）");
     else if (cmd === "dl_retry") notify("已重新排队", true);
-    else if (cmd === "dl_remove") notify("已移除记录", true);
+    else if (cmd === "dl_remove") notify("已移除任务记录（不会删除已下载的文件）", true);
     else if (cmd === "dl_pause") notify("已暂停", true);
     else if (cmd === "dl_cancel") notify("已取消", true);
     return done;

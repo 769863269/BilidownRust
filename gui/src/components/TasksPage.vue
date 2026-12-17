@@ -105,7 +105,6 @@ function eligible(cmd: BatchCmd): TaskDto[] {
 async function batchRun(cmd: BatchCmd) {
   const list = eligible(cmd);
   if (!list.length) return;
-  if (cmd === "dl_remove" && !confirm(`移除选中的 ${list.length} 条任务记录？（已下载的文件不会被删除）`)) return;
   if (cmd === "dl_cancel" && !confirm(`取消选中的 ${list.length} 个下载任务？已下载的分片会保留，可稍后继续。`)) return;
   let ok = 0, fail = 0;
   for (const t of list) {
@@ -114,7 +113,10 @@ async function batchRun(cmd: BatchCmd) {
       if (done) ok++; else fail++;
     } catch { fail++; }
   }
-  notify(`${BATCH_LABEL[cmd]}：成功 ${ok} 个${fail ? `，失败/未生效 ${fail} 个` : ""}`, ok > 0 && fail === 0);
+  const okNote = cmd === "dl_remove"
+    ? `已从列表移除 ${ok} 条任务记录（不会删除已下载的文件）`
+    : `${BATCH_LABEL[cmd]}：成功 ${ok} 个`;
+  notify(`${okNote}${fail ? `${ok > 0 ? "，" : ""}失败/未生效 ${fail} 个` : ""}`, ok > 0 && fail === 0);
   if (cmd === "dl_remove" && ok > 0) {
     const next = new Set(selected.value);
     for (const t of list) next.delete(t.id);
@@ -126,9 +128,6 @@ async function openDir(dest: string) {
   try { await invoke("open_path", { path: dest }); } catch (e) { notify(String(e)); }
 }
 async function act(id: number, cmd: string, state: string) {
-  if (cmd === "dl_remove") {
-    if (!confirm("移除这条任务记录？（已下载的文件不会被删除）")) return;
-  }
   const done = await taskAct(id, cmd);
   if (done && canResume(state)) notify("已继续下载", true);
 }

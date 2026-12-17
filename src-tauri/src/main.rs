@@ -1,4 +1,4 @@
-// Bilidown Rust GUI 后端（Tauri 2）
+﻿// Bilidown Rust GUI 后端（Tauri 2）
 //
 // 命令一览：
 // - 解析/下载：parse_video / download_start / dl_list / dl_pause / dl_resume / dl_cancel / dl_retry / dl_remove
@@ -575,39 +575,13 @@ fn open_path(path: String) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let explorer = std::env::var("SystemRoot")
-            .map(|r| format!("{r}\\explorer.exe"))
-            .unwrap_or_else(|_| "explorer.exe".into());
-
-        // 1) 直接创建 explorer 进程（CreateProcess，不经过 ShellExecute）。
-        // 文件必须用 raw_arg 保留 /select,"<path>" 的原始形态；目录用 arg
-        // 让 std 按需要加引号（explorer 对「只有路径」的引号是标准解析的）。
-        let spawn_result = if p.is_file() {
-            std::process::Command::new(&explorer)
-                .raw_arg(format!("/select,\"{}\"", p.display()))
-                .spawn()
-        } else {
-            std::process::Command::new(&explorer).arg(&p).spawn()
-        };
-        let spawn_error = match spawn_result {
-            Ok(mut child) => {
-                // 不等待窗口生命周期；只回收 explorer 的启动进程。
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(());
-            }
-            Err(e) => e,
-        };
-
-        // 2) 兜底：在独立线程里用 ShellExecuteW。独立线程避免 WebView2 调用
-        // 线程上的令牌/COM 状态影响 Shell 调用；lpParameters 是原始参数字符串。
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        // 在独立线程里调用 ShellExecuteW（避免占用/干扰 WebView2 调用线程）；
+        // 对文件用 explorer.exe + /select,"path" 原始参数，对目录直接打开目录。
         let target = p.clone();
-        let shell_code = std::thread::spawn(move || -> Result<isize, String> {
-            use windows::core::{HSTRING, PCWSTR};
-            use windows::Win32::UI::Shell::ShellExecuteW;
-            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let code = std::thread::spawn(move || -> isize {
             let operation = HSTRING::from("open");
             let result = if target.is_file() {
                 let file = HSTRING::from("explorer.exe");
@@ -617,17 +591,14 @@ fn open_path(path: String) -> Result<(), String> {
                 let file = HSTRING::from(target.as_os_str().to_string_lossy().as_ref());
                 unsafe { ShellExecuteW(None, &operation, &file, PCWSTR::null(), None, SW_SHOWNORMAL) }
             };
-            Ok(result.0 as isize)
+            result.0 as isize
         })
         .join()
         .map_err(|_| "Shell 线程异常退出".to_string())?;
-
-        match shell_code {
-            Ok(code) if code > 32 => Ok(()),
-            Ok(code) => Err(format!(
-                "打开失败（explorer 启动: {spawn_error}；ShellExecute 返回值 {code}）"
-            )),
-            Err(e) => Err(format!("打开失败（explorer 启动: {spawn_error}；{e}）")),
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!("打开失败（ShellExecute 返回值 {code}）"))
         }
     }
     #[cfg(not(windows))]
