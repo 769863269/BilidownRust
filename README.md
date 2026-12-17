@@ -86,7 +86,7 @@ B 站视频下载工具的**全新 Rust 重制版**（非原 Electron 项目修�
 
 | 项目 | 选择 |
 | --- | --- |
-| GUI | Tauri 2 + Web 前端（Vue3/React，尚未开始） |
+| GUI | Tauri 2 + Vue 3 + TypeScript（已完成：下载 / 任务 / 账号 / 设置 / 已下载 五个页面） |
 | 下载引擎 | 两套都做：**默认纯 Rust 自研**，设置可切换 aria2c |
 | 首个里程碑 | M0：工程骨架 + WBI 签名 + 链接解析 Demo |
 | 混流工具 | ffmpeg（`winget install Gyan.FFmpeg`，需加入 PATH） |
@@ -101,10 +101,13 @@ BilidownRust/
 ├── crates/
 │   ├── bili-core/           # 无 IO 的纯逻辑：bvid 转换、WBI 签名、命名、数据模型
 │   ├── bili-api/            # HTTP 客户端：nav/view/playurl，统一签名
-│   ├── downloader/          # 下载引擎（M0 为单连接骨架，M1 起分片+断点续传）
+│   ├── downloader/          # 下载引擎：分片 + 断点续传 + ffmpeg 混流
 │   ├── bili-content/        # 附加内容：封面 / 弹幕→ASS / CC字幕→SRT / NFO
 │   ├── bili-task/           # 任务队列：并发限制 + 暂停恢复 + 重试
 │   └── bili-cli/            # 命令行 Demo / 真机验证入口
+├── gui/                     # Vue 3 前端（Vite）
+├── src-tauri/               # GUI 的 Rust 后端（Tauri 2 命令）
+├── tools/                   # 打包脚本等工具
 └── docs/
 ```
 
@@ -178,6 +181,25 @@ bili-cli jointime 486906719           # 查指定 UP 主
 bili-cli srt2txt demo.srt             # SRT 字幕转纯文本，默认同名 .txt
 bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-mixed.mp4
 ```
+
+## GUI（桌面版）
+
+发布包里的 `bilidown-gui.exe`（Tauri 2 + WebView2 + Vue 3）就是桌面界面，解压即用：
+
+- **下载**页：粘贴 BV / av / 链接 → 解析 → 勾选条目（合集、分P、单视频）→ 选择画质/编码 →
+  设置本次保存位置 → 提交到任务队列。
+- **任务**页：实时进度（速度/已下载/总量/提交时间/错误信息）、状态筛选、单条与**多选批量**
+  暂停/继续/取消/重试/移除记录、展开详情（任务 ID、BV、CID、类型、输出路径）、打开输出目录。
+  布局设计说明见 [docs/tasks-list-design.md](docs/tasks-list-design.md)。
+- **账号**页：B 站扫码登录、登录态查看、退出。
+- **设置**页：保存位置、画质/编码偏好、并发数、文件命名模板、附加内容开关、下载引擎、ffmpeg 路径；
+  支持按项保存与「保存全部修改」。
+- **已下载**页：历史记录列表（含输出路径与打开目录）、导出/导入 `.bilidownexport`。
+
+GUI 与 CLI 共用同一份 `config.json` / `history.jsonl`，位置规则与下文一致。
+前端源码在 `gui/`，Tauri 后端（Rust 命令）在 `src-tauri/`。
+前端改动后需先在 `gui/` 下执行 `pnpm build`（Tauri 以 `gui/dist` 为资源目录），
+再 `cargo build --release -p bilidown-gui`。
 
 ### 下载记录与数据兼容（M6）
 

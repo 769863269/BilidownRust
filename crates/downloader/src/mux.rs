@@ -16,6 +16,18 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+/// Windows 上创建子进程时不弹出控制台窗口（否则 ffmpeg 会闪出黑框）。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 让 ffmpeg 子进程在 GUI 场景下静默运行：不继承/新建控制台窗口。
+fn silent(cmd: &mut Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW); // tokio 在 Windows 上的固有方法
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// 混流进度事件。
 #[derive(Debug, Clone)]
 pub enum MuxEvent {
@@ -222,7 +234,9 @@ impl Muxer {
 
     /// 检查 ffmpeg 是否可用（能执行 -version）。
     pub async fn check(&self) -> Result<String> {
-        let out = Command::new(&self.ffmpeg)
+        let mut cmd = Command::new(&self.ffmpeg);
+        silent(&mut cmd);
+        let out = cmd
             .arg("-version")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -276,6 +290,7 @@ impl Muxer {
         );
 
         let mut cmd = Command::new(&self.ffmpeg);
+        silent(&mut cmd);
         cmd.arg("-hide_banner")
             .arg("-y") // 覆盖已存在输出
             .arg("-i")
@@ -337,6 +352,7 @@ impl Muxer {
         info!("提取 MP3: {} -> {}", input.display(), output.display());
 
         let mut cmd = Command::new(&self.ffmpeg);
+        silent(&mut cmd);
         cmd.arg("-hide_banner")
             .arg("-y")
             .arg("-i")

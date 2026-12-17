@@ -211,6 +211,11 @@ struct TaskHandle {
     started: AtomicBool,
     /// 已自动重试次数（借鉴定于 Bili23：网络类失败自动重新排队，间隔逐次延长）。
     auto_retries: AtomicU32,
+    /// 是否有一个运行中的作业（含暂停后尚未退出的旧作业）。
+    ///
+    /// 与 `state` 的写入都放在同一把 state 锁内更新，保证
+    /// 「暂停 → 立刻继续」不会同时跑两个作业写同一批临时文件。
+    running: AtomicBool,
 }
 
 impl TaskHandle {
@@ -311,6 +316,7 @@ impl TaskQueue {
             job: boxed,
             started: AtomicBool::new(false),
             auto_retries: AtomicU32::new(0),
+            running: AtomicBool::new(false),
         });
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             tasks.push(handle.clone());
@@ -327,16 +333,17 @@ impl TaskQueue {
                 Ok(p) => p,
                 Err(_) => return,
             };
-            // 等待期间可能被取消/暂停，重新检查状态。
+            // 等待期间可能被暂停/取消：只有仍处于 Queued 才启动。
             {
                 let mut st = match handle.state.lock() {
                     Ok(s) => s,
                     Err(_) => return,
                 };
-                if matches!(*st, TaskState::Cancelled) {
+                if !matches!(*st, TaskState::Queued) {
                     return;
                 }
                 *st = TaskState::Running;
+                handle.running.store(true, Ordering::SeqCst);
             }
             emit(&inner);
 
@@ -353,33 +360,42 @@ impl TaskQueue {
                 on_change: inner.on_change.clone(),
             };
             let result = (handle.job)(reporter.clone(), flag.clone()).await;
+            let outcome: std::result::Result<(), String> =
+                result.map_err(|e| format!("{e:#}"));
 
             let cancelled = flag.load(Ordering::Relaxed);
-            let failed = match &result {
-                Err(_) => !cancelled,
-                _ => false,
-            };
+            let mut failed = false;
+            let mut respawn = false;
             if let Ok(mut st) = handle.state.lock() {
-                *st = match (&*st, result) {
-                    (TaskState::Cancelled, _) => TaskState::Cancelled,
-                    (_, Ok(())) => TaskState::Done,
-                    (_, Err(e)) => {
-                        if cancelled {
-                            TaskState::Paused
-                        } else {
-                            TaskState::Failed(e.to_string())
-                        }
-                    }
-                };
-            }
-            if let Ok(mut c) = handle.cancel.lock() {
-                *c = None;
-            }
-            if let Ok(mut p) = handle.progress.lock() {
-                p.speed_bps = 0.0;
+                if matches!(*st, TaskState::Cancelled) {
+                    // 取消是终态。
+                } else if outcome.is_ok() {
+                    *st = TaskState::Done;
+                } else if matches!(*st, TaskState::Queued) {
+                    // 旧作业收尾期间用户点了「继续」：本次错误作废，重新跑。
+                    respawn = true;
+                } else if matches!(*st, TaskState::Paused) || cancelled {
+                    *st = TaskState::Paused;
+                } else if let Err(e) = &outcome {
+                    *st = TaskState::Failed(e.clone());
+                    failed = true;
+                }
+                handle.running.store(false, Ordering::SeqCst);
+                // 清取消标志必须与状态变更同锁：否则紧接着的新运行会拿到旧标志。
+                if let Ok(mut c) = handle.cancel.lock() {
+                    *c = None;
+                }
+                if let Ok(mut p) = handle.progress.lock() {
+                    p.speed_bps = 0.0;
+                }
             }
             drop(permit);
             emit(&inner);
+
+            if respawn {
+                let q = TaskQueue { inner: inner.clone() };
+                q.spawn_run(handle.clone());
+            }
 
             // 自动重试（借鉴 Bili23）：非取消类失败且策略开启时，
             // 退避后重新排队。引擎按 .partN 断点续传，重试不浪费已下字节。
@@ -453,7 +469,7 @@ impl TaskQueue {
                 Ok(s) => s,
                 Err(_) => return false,
             };
-            if matches!(*st, TaskState::Done | TaskState::Cancelled | TaskState::Paused) {
+            if !matches!(*st, TaskState::Queued | TaskState::Running) {
                 return false;
             }
             *st = TaskState::Paused;
@@ -473,6 +489,7 @@ impl TaskQueue {
             Some(h) => h,
             None => return false,
         };
+        let needs_spawn;
         {
             let mut st = match h.state.lock() {
                 Ok(s) => s,
@@ -482,8 +499,13 @@ impl TaskQueue {
                 TaskState::Paused | TaskState::Failed(_) => *st = TaskState::Queued,
                 _ => return false,
             }
+            // 旧作业还在收尾时不能并发再起一个（两个作业会写同一临时文件）；
+            // 交给旧作业的收尾逻辑看到 Queued 后再重新启动。
+            needs_spawn = !h.running.load(Ordering::SeqCst);
         }
-        self.spawn_run(h);
+        if needs_spawn {
+            self.spawn_run(h);
+        }
         emit(&self.inner);
         true
     }
@@ -519,6 +541,7 @@ impl TaskQueue {
             Some(h) => h,
             None => return false,
         };
+        let needs_spawn;
         {
             let mut st = match h.state.lock() {
                 Ok(s) => s,
@@ -528,11 +551,41 @@ impl TaskQueue {
                 TaskState::Failed(_) | TaskState::Cancelled => *st = TaskState::Queued,
                 _ => return false,
             }
+            needs_spawn = !h.running.load(Ordering::SeqCst);
         }
         if let Ok(mut p) = h.progress.lock() {
-            *p = Progress::default();
+            // 不清空已下载字节：临时文件可能还在，引擎会续传；速度清零等新上报。
+            p.speed_bps = 0.0;
+            p.stage = Stage::Transfer;
         }
-        self.spawn_run(h);
+        if needs_spawn {
+            self.spawn_run(h);
+        }
+        emit(&self.inner);
+        true
+    }
+
+    /// 移除一个已进入终态的任务记录（Done / Cancelled / Failed）。
+    pub fn remove(&self, id: TaskId) -> bool {
+        let mut tasks = match self.inner.tasks.lock() {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let pos = match tasks.iter().position(|h| h.id == id) {
+            Some(p) => p,
+            None => return false,
+        };
+        {
+            let st = match tasks[pos].state.lock() {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            if !matches!(*st, TaskState::Done | TaskState::Cancelled | TaskState::Failed(_)) {
+                return false;
+            }
+        }
+        tasks.remove(pos);
+        drop(tasks);
         emit(&self.inner);
         true
     }

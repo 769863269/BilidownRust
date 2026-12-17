@@ -1,98 +1,266 @@
 <script setup lang="ts">
-// 设置页：配置项查看与修改（逐项保存 / 保存全部）
+// 设置页：分组展示配置项，带加载/错误状态；目录与 ffmpeg 路径用系统对话框选择
 
-import { ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import type { SettingsDto } from "../types";
 import { notify } from "../shared";
 
 const CONFIG_KEYS_HINT: Record<string, string> = {
-  output_dir: "输出目录（空 = exe 旁 Downloads）",
-  prefer_qn: "首选画质 qn（0 = 跟随登录态）",
-  prefer_codec: "首选编码（avc / hevc / av1，空 = 自动）",
-  concurrency: "批量并发数（1–16）",
-  file_template: "文件名模板（空 = 按类型自动）",
-  folder_template: "子目录模板（空 = 不建子目录）",
-  on_conflict: "重名策略（timestamp / overwrite）",
-  write_nfo: "写入 NFO 元数据（1/0）",
-  save_cover: "保存封面（1/0）",
-  save_danmaku: "保存弹幕 ASS（1/0）",
-  engine: "下载引擎（native / aria2c）",
-  ffmpeg_path: "ffmpeg 路径（空 = 自动探测）",
+  output_dir: "所有下载保存到这里；留空 = exe 旁的 Downloads",
+  prefer_qn: "0 = 跟随登录态自动选择；保存后对新提交的任务生效",
+  prefer_codec: "首选编码；选“自动”则取第一个可用候选",
+  concurrency: "每个任务的分片并发连接数（1–16），越高越快也越容易被限速",
+  file_template: "文件名模板（留空 = 按类型自动命名）",
+  folder_template: "子目录模板（留空 = 直接放在保存位置）",
+  on_conflict: "重名时：追加时间戳，或直接覆盖",
+  write_nfo: "是否为每个视频写入 NFO 元数据",
+  save_cover: "是否保存封面图片",
+  save_danmaku: "是否保存弹幕（ASS 字幕）",
+  engine: "native = 内置引擎（支持多线程+断点续传）；aria2c = 外部 aria2c",
+  ffmpeg_path: "ffmpeg 可执行文件路径；留空 = 自动探测 PATH 与常见位置",
 };
+
+const GROUPS: { title: string; hint?: string; keys: string[] }[] = [
+  { title: "保存位置与画质", keys: ["output_dir", "prefer_qn", "prefer_codec", "concurrency"] },
+  { title: "命名与附加文件", keys: ["file_template", "folder_template", "on_conflict", "write_nfo", "save_cover", "save_danmaku"] },
+  { title: "下载引擎", keys: ["engine", "ffmpeg_path"] },
+];
+
+const QN_OPTIONS: { value: string; label: string }[] = [
+  { value: "0", label: "自动（跟随登录态）" },
+  { value: "127", label: "8K" }, { value: "126", label: "杜比视界" }, { value: "125", label: "HDR" },
+  { value: "120", label: "4K" }, { value: "116", label: "1080P60" }, { value: "112", label: "1080P+" },
+  { value: "80", label: "1080P" }, { value: "74", label: "720P60" }, { value: "64", label: "720P" },
+  { value: "32", label: "480P" }, { value: "16", label: "360P" }, { value: "6", label: "240P" },
+];
+const CODEC_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "自动" }, { value: "avc1", label: "H.264 (avc1)" },
+  { value: "hev1", label: "H.265 (hev1)" }, { value: "av01", label: "AV1 (av01)" },
+];
+const CONFLICT_OPTIONS: { value: string; label: string }[] = [
+  { value: "timestamp", label: "重名时追加时间戳" }, { value: "overwrite", label: "直接覆盖" },
+];
+const ENGINE_OPTIONS: { value: string; label: string }[] = [
+  { value: "native", label: "内置引擎（native）" }, { value: "aria2c", label: "外部 aria2c" },
+];
 const BOOL_KEYS = new Set(["write_nfo", "save_cover", "save_danmaku"]);
 
+const SELECT_OPTIONS: Record<string, { value: string; label: string }[]> = {
+  prefer_qn: QN_OPTIONS,
+  prefer_codec: CODEC_OPTIONS,
+  on_conflict: CONFLICT_OPTIONS,
+  engine: ENGINE_OPTIONS,
+};
+
+const loading = ref(true);
+const loadError = ref("");
 const settings = ref<SettingsDto | null>(null);
-const settingDrafts = ref<Record<string, string>>({});
-const dirtyKeys = ref<Set<string>>(new Set());
+const drafts = ref<Record<string, string>>({});
+const saving = ref(false);
+
+const originals = computed<Record<string, string>>(() =>
+  Object.fromEntries((settings.value?.items ?? []).map(i => [i.key, i.value]))
+);
+const dirtyKeys = computed(() =>
+  Object.keys(drafts.value).filter(k => drafts.value[k] !== originals.value[k])
+);
+const allKeys = computed(() => (settings.value?.items ?? []).map(i => i.key));
+const extraKeys = computed(() => {
+  const known = new Set(GROUPS.flatMap(g => g.keys));
+  return allKeys.value.filter(k => !known.has(k));
+});
 
 async function loadSettings() {
+  loading.value = true;
+  loadError.value = "";
   try {
     settings.value = await invoke<SettingsDto>("get_settings");
-    settingDrafts.value = Object.fromEntries(settings.value.items.map(i => [i.key, i.value]));
-    dirtyKeys.value.clear();
-  } catch (e) { notify(String(e)); }
-}
-function onDraft(key: string, ev: Event) {
-  const v = (ev.target as HTMLInputElement).value;
-  settingDrafts.value[key] = v;
-  const orig = settings.value?.items.find(i => i.key === key)?.value ?? "";
-  if (v !== orig) dirtyKeys.value.add(key); else dirtyKeys.value.delete(key);
-}
-async function saveSetting(key: string) {
-  try {
-    await invoke("set_setting", { key, value: settingDrafts.value[key] ?? "" });
-    dirtyKeys.value.delete(key);
-    await loadSettings();
-    notify(`已保存 ${key}`, true);
-  } catch (e) { notify(String(e)); }
-}
-async function saveAllDirty() {
-  for (const key of [...dirtyKeys.value]) await saveSetting(key);
+    drafts.value = Object.fromEntries(settings.value.items.map(i => [i.key, i.value]));
+  } catch (e) {
+    loadError.value = String(e);
+    notify(`读取设置失败：${String(e)}`);
+  } finally {
+    loading.value = false;
+  }
 }
 
+function setDraft(key: string, value: string) {
+  drafts.value = { ...drafts.value, [key]: value };
+}
+
+function onInput(key: string, ev: Event) {
+  setDraft(key, (ev.target as HTMLInputElement | HTMLSelectElement).value);
+}
+
+async function saveKeys(keys: string[]) {
+  if (keys.length === 0) return;
+  saving.value = true;
+  const failed: string[] = [];
+  for (const key of keys) {
+    const v = drafts.value[key] ?? "";
+    try {
+      await invoke("set_setting", { key, value: v });
+    } catch (e) {
+      failed.push(`${key}：${String(e)}`);
+    }
+  }
+  saving.value = false;
+  await loadSettings();
+  if (failed.length) {
+    notify(`部分设置保存失败：${failed.join("；")}`);
+  } else {
+    notify(`已保存 ${keys.length} 项设置`, true);
+  }
+}
+
+function saveSetting(key: string) { saveKeys([key]); }
+function saveAllDirty() { saveKeys(dirtyKeys.value); }
+
+async function pickDirectory(key: string) {
+  try {
+    const selected = await open({ directory: true, multiple: false, title: "选择保存位置" });
+    if (typeof selected === "string") setDraft(key, selected);
+  } catch (e) { notify(`打开目录选择器失败：${String(e)}`); }
+}
+async function pickFfmpeg(key: string) {
+  try {
+    const selected = await open({
+      multiple: false,
+      title: "选择 ffmpeg.exe",
+      filters: [{ name: "ffmpeg 可执行文件", extensions: ["exe"] }],
+    });
+    if (typeof selected === "string") setDraft(key, selected);
+  } catch (e) { notify(`打开文件选择器失败：${String(e)}`); }
+}
+
+onMounted(loadSettings);
 defineExpose({ loadSettings });
 </script>
 
 <template>
-  <section>
-    <div v-if="settings" class="card">
-      <h2>设置</h2>
-      <p class="sub dim">配置文件：{{ settings.config_path }}</p>
-      <div v-for="item in settings.items" :key="item.key" class="setting-row">
-        <label :for="'set-' + item.key">
-          <code>{{ item.key }}</code>
-          <span class="hint">{{ CONFIG_KEYS_HINT[item.key] ?? "" }}</span>
-        </label>
-        <template v-if="BOOL_KEYS.has(item.key)">
-          <select
-            :id="'set-' + item.key"
-            :value="settingDrafts[item.key]"
-            @change="onDraft(item.key, $event)"
-          >
-            <option value="1">开启</option>
-            <option value="0">关闭</option>
-          </select>
-        </template>
-        <template v-else>
-          <input
-            :id="'set-' + item.key"
-            :value="settingDrafts[item.key]"
-            @input="onDraft(item.key, $event)"
-            @keyup.enter="saveSetting(item.key)"
-          />
-        </template>
-        <button
-          v-if="dirtyKeys.has(item.key)"
-          class="primary small"
-          @click="saveSetting(item.key)"
-        >保存</button>
-      </div>
-      <div class="row" style="margin-top: 16px">
-        <button class="primary" :disabled="dirtyKeys.size === 0" @click="saveAllDirty">
-          保存全部修改（{{ dirtyKeys.size }}）
+  <section class="settings-page">
+    <div v-if="loading && !settings" class="card state-card">
+      <p>正在读取设置…</p>
+    </div>
+    <div v-else-if="loadError && !settings" class="card state-card">
+      <p class="error">读取设置失败：{{ loadError }}</p>
+      <button class="primary" @click="loadSettings">重试</button>
+    </div>
+    <template v-else-if="settings">
+      <div class="card settings-head">
+        <div>
+          <h2>设置</h2>
+          <p class="sub dim">配置文件：{{ settings.config_path }}</p>
+        </div>
+        <button class="primary" :disabled="dirtyKeys.length === 0 || saving" @click="saveAllDirty">
+          {{ saving ? "保存中…" : `保存全部修改（${dirtyKeys.length}）` }}
         </button>
       </div>
+
+      <div v-for="group in GROUPS" :key="group.title" class="card setting-group">
+        <h3>{{ group.title }}</h3>
+        <template v-for="key in group.keys" :key="key">
+          <div v-if="allKeys.includes(key)" class="setting-row">
+            <label :for="'set-' + key">
+              <span class="setting-name">{{ key }}</span>
+              <span class="hint">{{ CONFIG_KEYS_HINT[key] ?? "" }}</span>
+            </label>
+
+            <div class="setting-input">
+              <!-- 保存位置 -->
+              <template v-if="key === 'output_dir' || key === 'ffmpeg_path'">
+                <input
+                  :id="'set-' + key"
+                  :value="drafts[key]"
+                  :placeholder="key === 'output_dir' ? '留空 = exe 旁 Downloads' : '留空 = 自动探测'"
+                  @input="onInput(key, $event)"
+                />
+                <button class="ghost" @click="key === 'output_dir' ? pickDirectory(key) : pickFfmpeg(key)">
+                  {{ key === 'output_dir' ? "选择目录…" : "选择文件…" }}
+                </button>
+              </template>
+
+              <!-- 布尔开关 -->
+              <select
+                v-else-if="BOOL_KEYS.has(key)"
+                :id="'set-' + key"
+                :value="drafts[key] === '1' ? '1' : drafts[key] === '0' ? '0' : drafts[key]"
+                @change="onInput(key, $event)"
+              >
+                <option value="1">开启</option>
+                <option value="0">关闭</option>
+              </select>
+
+              <!-- 枚举下拉 -->
+              <select
+                v-else-if="SELECT_OPTIONS[key]"
+                :id="'set-' + key"
+                :value="drafts[key]"
+                @change="onInput(key, $event)"
+              >
+                <option v-for="o in SELECT_OPTIONS[key]" :key="o.value" :value="o.value">{{ o.label }}</option>
+                <option
+                  v-if="!SELECT_OPTIONS[key].some(o => o.value === drafts[key])"
+                  :value="drafts[key]"
+                >当前值：{{ drafts[key] }}</option>
+              </select>
+
+              <!-- 并发数 -->
+              <input
+                v-else-if="key === 'concurrency'"
+                :id="'set-' + key"
+                type="number"
+                min="1"
+                max="16"
+                :value="drafts[key]"
+                @input="onInput(key, $event)"
+              />
+
+              <!-- 模板等自由文本 -->
+              <input
+                v-else
+                :id="'set-' + key"
+                :value="drafts[key]"
+                @input="onInput(key, $event)"
+              />
+            </div>
+
+            <button
+              class="primary small"
+              :disabled="!dirtyKeys.includes(key) || saving"
+              :style="{ visibility: dirtyKeys.includes(key) ? 'visible' : 'hidden' }"
+              @click="saveSetting(key)"
+            >保存</button>
+          </div>
+        </template>
+
+        <template v-if="group.title === '下载引擎' && extraKeys.length">
+          <div v-for="key in extraKeys" :key="key" class="setting-row">
+            <label :for="'set-' + key">
+              <span class="setting-name">{{ key }}</span>
+              <span class="hint">扩展配置项</span>
+            </label>
+            <div class="setting-input">
+              <input :id="'set-' + key" :value="drafts[key]" @input="onInput(key, $event)" />
+            </div>
+            <button
+              class="primary small"
+              :disabled="!dirtyKeys.includes(key) || saving"
+              :style="{ visibility: dirtyKeys.includes(key) ? 'visible' : 'hidden' }"
+              @click="saveSetting(key)"
+            >保存</button>
+          </div>
+        </template>
+        <p v-else-if="group.title === '下载引擎' && !allKeys.includes('engine') && !allKeys.includes('ffmpeg_path') && extraKeys.length === 0" class="dim sub">
+          未返回设置项
+        </p>
+      </div>
+    </template>
+    <div v-else class="card state-card">
+      <p class="dim">暂无设置数据</p>
+      <button class="primary" @click="loadSettings">重新读取</button>
     </div>
   </section>
 </template>

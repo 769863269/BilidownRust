@@ -25,6 +25,7 @@ function switchTab(t: TabKey) {
   if (t === "settings") settingsPage.value?.loadSettings();
   if (t === "history") historyPage.value?.loadHistory();
   if (t === "login") loginPage.value?.refreshMe();
+  if (t === "download") downloadPage.value?.loadOutputDir();
 }
 
 onMounted(async () => {
@@ -60,7 +61,7 @@ watch(tab, t => {
     <div v-if="notice" :class="['notice', noticeOk ? 'ok' : 'err']">{{ notice }}</div>
 
     <main class="content">
-      <DownloadPage v-show="tab === 'download'" ref="downloadPage" @submitted="switchTab('tasks')" />
+      <DownloadPage v-show="tab === 'download'" ref="downloadPage" @submitted="switchTab('tasks')" @open-settings="switchTab('settings')" />
       <TasksPage v-show="tab === 'tasks'" />
       <LoginPage v-show="tab === 'login'" ref="loginPage" />
       <SettingsPage v-show="tab === 'settings'" ref="settingsPage" />
@@ -238,4 +239,61 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-toolbar { justify-content: space-between; flex-wrap: wrap; }
+.save-location-row { margin-bottom: 12px; gap: 10px; }
+.save-location-row .sub { margin: 0; }
+
+/* 任务页扩展：汇总条、标签、详情、批量工具栏 */
+.tasks-tools {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 18px;
+}
+.sel-all { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.88rem; }
+.sel-all input, .sel-box { width: 15px; height: 15px; margin: 0; accent-color: #fb7299; cursor: pointer; }
+.sel-box { flex-shrink: 0; }
+.sel-info { color: #fb7299; font-weight: 600; font-size: 0.88rem; }
+.batch-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.batch-bar button { padding: 5px 12px; font-size: 0.82rem; }
+.tasks li.selected { border-color: #fb7299; box-shadow: inset 0 0 0 1px #fb7299; }
+.tasks li.selected.done { opacity: 1; }
+.tasks-summary {
+  display: flex; align-items: center; gap: 22px; flex-wrap: wrap;
+  padding: 12px 18px;
+}
+.ts-item { display: flex; align-items: baseline; gap: 6px; }
+.ts-item b { font-size: 1.25rem; }
+.ts-item span { font-size: 0.82rem; color: #888; }
+.ts-filters { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
+.ts-filters button { padding: 5px 12px; font-size: 0.82rem; }
+button.ghost { background: transparent; border: 1px solid #d0d3dc; color: #666; }
+button.ghost:hover { background: #f0f1f5; color: #2c3e50; filter: none; }
+button.ghost.active { background: #fce3ea; border-color: #fb7299; color: #fb7299; font-weight: 600; }
+button.ghost.danger { color: #c0392b; border-color: #f5b7b1; }
+.t-titlewrap { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.t-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.tag { font-size: 0.75rem; color: #666; background: #eef0f4; border-radius: 6px; padding: 1px 7px; }
+.tag.kind { background: #fce3ea; color: #c9577c; }
+.t-pct { font-weight: 600; color: #2c3e50; }
+.t-detail {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 16px; margin-top: 10px; padding: 10px 12px;
+  background: #fafbfd; border: 1px solid #f0f1f5; border-radius: 8px;
+  font-size: 0.84rem;
+}
+.t-detail > div { min-width: 0; }
+.t-detail .wide { grid-column: 1 / -1; }
+.t-detail .dim { display: block; margin-bottom: 2px; font-size: 0.78rem; }
+.t-detail code { word-break: break-all; color: #2c3e50; }
+
+/* 设置页扩展 */
+.settings-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.settings-head h2 { margin: 0 0 6px; }
+.setting-group h3 { margin: 0 0 8px; font-size: 1rem; }
+.setting-row:last-child { border-bottom: none; }
+.setting-name { font-size: 0.9rem; color: #2c3e50; font-weight: 600; font-family: Consolas, monospace; }
+.setting-input { display: flex; gap: 8px; min-width: 0; }
+.setting-input input, .setting-input select { flex: 1; min-width: 0; }
+.setting-input input[type="number"] { max-width: 120px; }
+.state-card { text-align: center; padding: 36px 20px; }
+.state-card .primary { margin-top: 8px; }
 </style>

@@ -4,6 +4,7 @@
   "description": "BilidownRust 主窗口能力：核心默认权限（含 core:event:default 的 listen/unlisten/emit）",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:default"
   ]
 }

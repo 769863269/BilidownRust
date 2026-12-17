@@ -3,7 +3,8 @@
 //! 设计要点：
 //! - 先用 `Range: bytes=0-0` 探测总大小与服务端是否支持 Range（比 HEAD 更可靠，B 站 CDN 对 HEAD 支持不一）。
 //! - 支持 Range 且文件足够大时并发下载 N 个分片，每片写入独立的 `.part{i}` 文件。
-//! - 断点续传依据 `.part{i}` 文件已有字节数推断进度，无需额外 manifest（分片边界确定性计算）。
+//! - 断点续传依据 `.part{i}` 文件已有字节数推断进度；分片布局（总大小、片数）
+//!   写在 `<dest>.parts.json` 清单里，布局变化时丢弃旧分片，避免按错误边界续传。
 //! - 单片失败重试 RETRY 次，重试前把该文件截断回本次分片已确认字节，避免重复数据。
 //! - 进度通过每 200ms 汇总各 `.part{i}` 文件大小之和得到，天然兼容重试与断点续传，速度按增量计算。
 
@@ -16,9 +17,10 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE, RANGE, REFERER, USER_AGENT};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 const DEFAULT_CONCURRENCY: usize = 8;
@@ -134,6 +136,25 @@ fn part_path(dest: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.part{}", dest.display(), index))
 }
 
+/// 多分片布局清单：布局不一致时旧 `.partN` 文件不可信。
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct PartsManifest {
+    total: u64,
+    n: usize,
+}
+
+fn manifest_path(dest: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.parts.json", dest.display()))
+}
+
+/// 清理某个目标文件的旧分片与清单（最多 64 片，覆盖历史遗留布局）。
+async fn clear_parts(dest: &Path) {
+    for i in 0..64 {
+        tokio::fs::remove_file(part_path(dest, i)).await.ok();
+    }
+    tokio::fs::remove_file(manifest_path(dest)).await.ok();
+}
+
 #[derive(Debug, Clone)]
 pub struct Downloader {
     client: Client,
@@ -224,11 +245,29 @@ impl Downloader {
         info!("资源大小 {total} 字节，Range 支持={supports_range}");
 
         if !supports_range || total < MIN_MULTI_SIZE || opts.concurrent <= 1 {
-            return self.download_single(&opts, total, &mut on_progress).await;
+            return self.download_single(&opts, total, supports_range, &mut on_progress).await;
         }
 
         let max_by_size = (total / MIN_MULTI_SIZE).max(1) as usize;
         let n = opts.concurrent.min(max_by_size).max(1);
+        // 续传前校验布局：总大小或片数变了（换画质/改并发）就丢弃旧分片，
+        // 否则会按新边界去续旧数据，静默损坏文件。
+        let wanted = PartsManifest { total, n };
+        let layout_ok = tokio::fs::read(manifest_path(&opts.dest))
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PartsManifest>(&b).ok())
+            .map(|m| m == wanted)
+            .unwrap_or(false);
+        if !layout_ok {
+            clear_parts(&opts.dest).await;
+        }
+        tokio::fs::write(
+            manifest_path(&opts.dest),
+            serde_json::to_vec(&wanted).unwrap_or_default(),
+        )
+        .await?;
+
         let parts: Vec<Part> = compute_parts(total, n)
             .into_iter()
             .enumerate()
@@ -280,35 +319,39 @@ impl Downloader {
         let headers = self.build_headers(&opts);
         let url = opts.url.clone();
         let cancel = opts.cancel.clone();
-        let mut tasks = Vec::with_capacity(parts.len());
+        let mut set = JoinSet::new();
         for part in parts {
             let client = client.clone();
             let headers = headers.clone();
             let url = url.clone();
             let cancel = cancel.clone();
-            tasks.push(tokio::spawn(async move {
+            set.spawn(async move {
                 Self::download_part(client, headers, &url, part, cancel).await
-            }));
+            });
         }
-        // 边等待分片完成，边把进度回调出去。
-        let mut download_all = Box::pin(async {
-            for task in tasks {
-                task.await??;
-            }
-            Ok::<_, anyhow::Error>(())
-        });
-        loop {
+        // 边等待分片完成，边把进度回调出去。任一分片失败立即中止其余分片并
+        // 等它们真正退出：旧实现直接 drop 掉 JoinHandle，后台任务会继续写
+        // 同一批 .partN 文件，下一次续传就可能与它们并发写同一个文件。
+        let download_result: Result<()> = loop {
             tokio::select! {
-                result = &mut download_all => {
-                    result?;
-                    break;
+                joined = set.join_next() => {
+                    match joined {
+                        None => break Ok(()),
+                        Some(Ok(Ok(_))) => {}
+                        Some(Ok(Err(e))) => break Err(e),
+                        Some(Err(e)) => break Err(anyhow!("分片任务异常: {e}")),
+                    }
                 }
                 Some(progress) = rx.recv() => {
                     on_progress(progress);
                 }
             }
-        }
+        };
         report_handle.abort();
+        set.abort_all();
+        // 等所有分片任务退出（它们持有分片文件句柄，退出后文件长度才稳定）。
+        while set.join_next().await.is_some() {}
+        download_result?;
 
         if opts.is_cancelled() {
             // 保留 .partN 文件以便下次续传
@@ -316,6 +359,7 @@ impl Downloader {
         }
 
         self.merge_parts(&opts.dest, n).await?;
+        tokio::fs::remove_file(manifest_path(&opts.dest)).await.ok();
         let elapsed = start_time.elapsed().as_secs_f64();
         on_progress(DownloadProgress {
             downloaded: total,
@@ -330,37 +374,117 @@ impl Downloader {
         &self,
         opts: &DownloadOptions,
         total: u64,
+        supports_range: bool,
         on_progress: &mut F,
     ) -> Result<u64>
     where
         F: FnMut(DownloadProgress) + Send,
     {
         info!("使用单连接下载");
-        let resp = self
-            .client
-            .get(&opts.url)
-            .headers(self.build_headers(opts))
-            .send()
-            .await?
-            .error_for_status()?;
-        let actual_total = resp.content_length().unwrap_or(total);
-        let mut file = tokio::fs::File::create(&opts.dest).await?;
-        let mut stream = resp.bytes_stream();
-        let mut downloaded = 0u64;
-        let start = Instant::now();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            file.write_all(&chunk).await?;
-            downloaded += chunk.len() as u64;
-            let elapsed = start.elapsed().as_secs_f64();
-            on_progress(DownloadProgress {
-                downloaded,
-                total: actual_total,
-                speed_bps: if elapsed > 0.0 { downloaded as f64 / elapsed } else { 0.0 },
-            });
+        // 单连接同样支持断点续传：已写入的字节就是有效前缀，用 Range 从
+        // 该偏移继续；服务端不支持 Range 时只能从头重下。
+        let mut existing = 0u64;
+        if supports_range && opts.dest.exists() {
+            let sz = tokio::fs::metadata(&opts.dest).await?.len();
+            if sz <= total {
+                existing = sz;
+            }
         }
-        file.flush().await?;
-        Ok(downloaded)
+        if existing == total && total > 0 {
+            on_progress(DownloadProgress { downloaded: total, total, speed_bps: 0.0 });
+            return Ok(total);
+        }
+
+        let mut last_err: Option<anyhow::Error> = None;
+        let start = Instant::now();
+        for attempt in 0..RETRY {
+            let result: Result<u64> = async {
+                if opts.is_cancelled() {
+                    bail!("下载已取消（临时文件保留，可续传）");
+                }
+                let mut req = self
+                    .client
+                    .get(&opts.url)
+                    .headers(self.build_headers(opts));
+                if existing > 0 && supports_range {
+                    req = req.header(RANGE, format!("bytes={existing}-"));
+                }
+                let resp = req.send().await?.error_for_status()?;
+                let status = resp.status().as_u16();
+                let resumed = existing > 0 && supports_range && status == 206;
+                if existing > 0 && supports_range && !resumed {
+                    // 服务端/中间缓存忽略了 Range：只能从头写，避免尾部数据拼错。
+                    existing = 0;
+                }
+                let mut file = if resumed {
+                    let mut f = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(false)
+                        .open(&opts.dest)
+                        .await?;
+                    f.seek(std::io::SeekFrom::Start(existing)).await?;
+                    f
+                } else {
+                    tokio::fs::File::create(&opts.dest).await?
+                };
+                if existing > 0 {
+                    on_progress(DownloadProgress {
+                        downloaded: existing,
+                        total,
+                        speed_bps: 0.0,
+                    });
+                }
+                let mut stream = resp.bytes_stream();
+                let mut downloaded = existing;
+                loop {
+                    let chunk = match tokio::time::timeout(CHUNK_TIMEOUT, stream.next()).await {
+                        Ok(Some(c)) => c?,
+                        Ok(None) => break,
+                        Err(_) => bail!("单连接读取超时（{}s 无数据）", CHUNK_TIMEOUT.as_secs()),
+                    };
+                    if opts.is_cancelled() {
+                        file.flush().await.ok();
+                        bail!("下载已取消（临时文件保留，可续传）");
+                    }
+                    file.write_all(&chunk).await?;
+                    downloaded += chunk.len() as u64;
+                    let elapsed = start.elapsed().as_secs_f64();
+                    on_progress(DownloadProgress {
+                        downloaded,
+                        total,
+                        speed_bps: if elapsed > 0.0 { downloaded as f64 / elapsed } else { 0.0 },
+                    });
+                }
+                file.flush().await?;
+                if downloaded != total {
+                    bail!("单连接下载未完成: {downloaded} / {total} 字节");
+                }
+                Ok(downloaded)
+            }
+            .await;
+
+            match result {
+                Ok(done) => return Ok(done),
+                Err(e) => {
+                    if opts.is_cancelled() {
+                        return Err(e);
+                    }
+                    warn!("单连接第 {}/{} 次失败: {e}", attempt + 1, RETRY);
+                    last_err = Some(e);
+                    // 保留已收到的前缀（≤ total），下次从文件长度续传。
+                    let sz = tokio::fs::metadata(&opts.dest).await.map(|m| m.len()).unwrap_or(0);
+                    if supports_range && sz < total {
+                        existing = sz;
+                    } else if sz >= total {
+                        existing = 0;
+                        tokio::fs::remove_file(&opts.dest).await.ok();
+                    } else {
+                        existing = 0;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("单连接下载失败")))
     }
 
     /// 下载单个分片，支持断点续传与失败重试。
@@ -441,26 +565,50 @@ impl Downloader {
             .await;
 
             match result {
-                Ok(wrote) => {
+                Ok(_wrote) => {
                     let final_size = tokio::fs::metadata(&part.path).await?.len();
-                    if final_size != expected {
-                        bail!("分片 {} 合并前校验失败: {} != {}", part.index, final_size, expected);
+                    if final_size == expected {
+                        return Ok(existing + _wrote);
                     }
-                    return Ok(existing + wrote);
+                    // 流提前 EOF：已写入部分是有效前缀，更新续传偏移后重试。
+                    last_err = Some(anyhow!(
+                        "分片 {} 提前结束: {} != {}",
+                        part.index, final_size, expected
+                    ));
                 }
                 Err(e) => {
-                    warn!("分片 {} 第 {}/{} 次失败: {e}", part.index, attempt + 1, RETRY);
-                    last_err = Some(e);
-                    // 截断回本次分片已确认字节，避免重试叠加重复数据
-                    if let Ok(f) = tokio::fs::OpenOptions::new().write(true).open(&part.path).await {
-                        let _ = f.set_len(existing).await;
+                    // 取消/暂停不是失败：不清掉本次已写入的字节，也不重试。
+                    if cancelled() {
+                        return Err(e);
                     }
-                    // 线性退避 + 随机抖动：多分片同时失败时避免在同一时刻集中重试（重试风暴）
-                    let base = 400 * (attempt as u64 + 1);
-                    let jitter = rand::random_range(0..=base / 2);
-                    tokio::time::sleep(Duration::from_millis(base + jitter)).await;
+                    last_err = Some(e);
                 }
             }
+            if cancelled() {
+                return Err(last_err.unwrap_or_else(|| anyhow!("分片 {} 已暂停", part.index)));
+            }
+            warn!(
+                "分片 {} 第 {}/{} 次失败: {}",
+                part.index,
+                attempt + 1,
+                RETRY,
+                last_err.as_ref().map(|e| e.to_string()).unwrap_or_default()
+            );
+            // 保留磁盘上已经完整写入的前缀：续传偏移 = 实际文件长度。
+            let sz = tokio::fs::metadata(&part.path).await.map(|m| m.len()).unwrap_or(0);
+            if sz > expected {
+                tokio::fs::remove_file(&part.path).await.ok();
+                existing = 0;
+            } else {
+                existing = sz;
+                if existing == expected {
+                    return Ok(existing);
+                }
+            }
+            // 线性退避 + 随机抖动：多分片同时失败时避免在同一时刻集中重试（重试风暴）
+            let base = 400 * (attempt as u64 + 1);
+            let jitter = rand::random_range(0..=base / 2);
+            tokio::time::sleep(Duration::from_millis(base + jitter)).await;
         }
         Err(last_err.unwrap_or_else(|| anyhow!("分片 {} 下载失败", part.index)))
     }
@@ -572,7 +720,14 @@ mod integration_tests {
                     let range = req.lines().find_map(|line| {
                         let l = line.trim();
                         if l.to_ascii_lowercase().starts_with("range:") {
-                            l.split_once([':', '=']).map(|(_, v)| v.trim().to_string())
+                            l.split_once(':').map(|(_, v)| {
+                                v.trim()
+                                    .strip_prefix("bytes=")
+                                    .or_else(|| v.trim().strip_prefix("BYTES="))
+                                    .unwrap_or(v.trim())
+                                    .trim()
+                                    .to_string()
+                            })
                         } else {
                             None
                         }
@@ -684,6 +839,56 @@ mod integration_tests {
         // total=400000, concurrent=4 → 每片 100000 字节；给第 0 片预置前 30000 字节
         let part0 = part_path(dest, 0);
         tokio::fs::write(&part0, &body[..30_000]).await.unwrap();
+    }
+
+    /// 多分片续传：已有清单匹配时沿用旧分片，从断点继续且字节一致。
+    #[tokio::test]
+    async fn multi_part_resume_with_matching_manifest() {
+        let body: Vec<u8> = (0..8_400_000u32).map(|i| (i % 251) as u8).collect();
+        let url = spawn_range_server(Arc::new(body.clone())).await;
+        let dest = tmp_dir("multiresume").join("out.bin");
+        tokio::fs::create_dir_all(dest.parent().unwrap()).await.unwrap();
+        tokio::fs::write(part_path(&dest, 0), &body[..1_500_000]).await.unwrap();
+        tokio::fs::write(
+            manifest_path(&dest),
+            serde_json::to_vec(&PartsManifest { total: body.len() as u64, n: 2 }).unwrap(),
+        )
+        .await
+        .unwrap();
+        let dl = Downloader::with_client(test_client());
+        let size = dl
+            .download(DownloadOptions::new(&url, &dest).concurrent(2), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert!(!manifest_path(&dest).exists(), "完成后清单应清理");
+        tokio::fs::remove_dir_all(dest.parent().unwrap()).await.ok();
+    }
+
+    /// 清单不匹配（总大小/片数变化）时必须丢弃旧分片，不能按新边界续旧数据。
+    #[tokio::test]
+    async fn multi_part_layout_change_discards_stale_parts() {
+        let body: Vec<u8> = (0..8_400_000u32).map(|i| (i % 197) as u8).collect();
+        let url = spawn_range_server(Arc::new(body.clone())).await;
+        let dest = tmp_dir("stale").join("out.bin");
+        tokio::fs::create_dir_all(dest.parent().unwrap()).await.unwrap();
+        // 旧布局残留：垃圾分片 + 旧清单
+        tokio::fs::write(part_path(&dest, 0), vec![0xAAu8; 500_000]).await.unwrap();
+        tokio::fs::write(
+            manifest_path(&dest),
+            serde_json::to_vec(&PartsManifest { total: 123, n: 9 }).unwrap(),
+        )
+        .await
+        .unwrap();
+        let dl = Downloader::with_client(test_client());
+        let size = dl
+            .download(DownloadOptions::new(&url, &dest).concurrent(2), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        tokio::fs::remove_dir_all(dest.parent().unwrap()).await.ok();
     }
 
     /// 服务端不支持 Range 时回退单连接，字节仍一致。

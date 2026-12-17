@@ -42,6 +42,9 @@ export function notify(msg: string, ok = false) {
 export function stateLabel(s: string): string {
   return { queued: "排队中", running: "下载中", paused: "已暂停", done: "已完成", cancelled: "已取消", failed: "失败" }[s] ?? s;
 }
+export function stageLabel(s: string): string {
+  return { transfer: "下载中", queued: "排队中", muxing: "混流中" }[s?.toLowerCase?.() ?? ""] ?? s;
+}
 export function canPause(s: string) { return s === "running" || s === "queued"; }
 export function canResume(s: string) { return s === "paused"; }
 export function canCancel(s: string) { return s === "running" || s === "queued" || s === "paused"; }
@@ -64,6 +67,9 @@ export async function taskAct(id: number, cmd: string): Promise<boolean> {
     const done = await invoke<boolean>(cmd, { id });
     if (!done) notify("操作未生效（任务可能已结束）");
     else if (cmd === "dl_retry") notify("已重新排队", true);
+    else if (cmd === "dl_remove") notify("已移除记录", true);
+    else if (cmd === "dl_pause") notify("已暂停", true);
+    else if (cmd === "dl_cancel") notify("已取消", true);
     return done;
   } catch (e) { notify(String(e)); return false; }
 }

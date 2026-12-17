@@ -46,6 +46,11 @@ pub fn default_stem_template(kind: DownloadKind) -> &'static str {
 pub struct GuiJob {
     pub bvid: String,
     pub cid: u64,
+    /// 合集条目解析时拿不到 cid（为 0），下载阶段补拉后回写到这个共享单元，
+    /// 让任务列表的「CID」字段在运行中更新为真实值。
+    pub cid_cell: Arc<Mutex<u64>>,
+    /// 下载类型标签（单视频/分 P/合集），仅用于任务列表展示
+    pub kind_label: String,
     pub ctx: NamingContext,
     pub template: String,
     pub folder: String,
@@ -61,6 +66,12 @@ pub struct GuiJob {
 pub struct TaskDto {
     pub id: u64,
     pub title: String,
+    pub bvid: String,
+    pub cid: u64,
+    pub kind: String,
+    pub prefer_qn: i64,
+    pub prefer_codec: String,
+    pub added_at: String,
     pub dest: String,
     pub state: String,
     pub error: Option<String>,
@@ -71,10 +82,22 @@ pub struct TaskDto {
     pub fraction: f64,
 }
 
+/// 提交时记录的任务元信息（队列本身只有状态/进度，不含业务字段）
+#[derive(Debug, Clone)]
+struct TaskMeta {
+    title: String,
+    bvid: String,
+    cid: Arc<Mutex<u64>>,
+    kind: String,
+    prefer_qn: i64,
+    prefer_codec: String,
+    added_at: String,
+}
+
 /// 下载管理器：包装 TaskQueue，记录 id → 标题映射
 pub struct DownloadManager {
     queue: TaskQueue,
-    titles: Mutex<std::collections::HashMap<u64, String>>,
+    meta: Mutex<std::collections::HashMap<u64, TaskMeta>>,
 }
 
 impl DownloadManager {
@@ -82,12 +105,21 @@ impl DownloadManager {
         Self {
             // 并发 2：与 CLI 批量模式一致，太高会触发 B 站风控
             queue: TaskQueue::new(2),
-            titles: Mutex::new(std::collections::HashMap::new()),
+            meta: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     /// 提交任务；返回任务 id
     pub fn submit(&self, job: GuiJob, title: String) -> anyhow::Result<u64> {
+        let meta = TaskMeta {
+            title: title.clone(),
+            bvid: job.bvid.clone(),
+            cid: job.cid_cell.clone(),
+            kind: job.kind_label.clone(),
+            prefer_qn: job.prefer_qn,
+            prefer_codec: job.prefer_codec.clone(),
+            added_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        };
         let spec = TaskSpec::new(title.clone(), PathBuf::from("."));
         let id = self.queue.submit(spec, move |reporter, cancel| {
             let job = job.clone();
@@ -95,7 +127,7 @@ impl DownloadManager {
                 run_gui_download(&job, &reporter, cancel).await
             }
         });
-        self.titles.lock().unwrap().insert(id, title);
+        self.meta.lock().unwrap().insert(id, meta);
         Ok(id)
     }
 
@@ -104,12 +136,10 @@ impl DownloadManager {
             .snapshot()
             .into_iter()
             .map(|t| {
-                let title = self
-                    .titles
-                    .lock()
-                    .unwrap()
-                    .get(&t.id)
-                    .cloned()
+                let m = self.meta.lock().unwrap().get(&t.id).cloned();
+                let title = m
+                    .as_ref()
+                    .map(|m| m.title.clone())
                     .unwrap_or_else(|| t.title.clone());
                 let (state, error) = match &t.state {
                     TaskState::Queued => ("queued", None),
@@ -122,6 +152,12 @@ impl DownloadManager {
                 TaskDto {
                     id: t.id,
                     title,
+                    bvid: m.as_ref().map(|m| m.bvid.clone()).unwrap_or_default(),
+                    cid: m.as_ref().map(|m| *m.cid.lock().unwrap()).unwrap_or(0),
+                    kind: m.as_ref().map(|m| m.kind.clone()).unwrap_or_default(),
+                    prefer_qn: m.as_ref().map(|m| m.prefer_qn).unwrap_or(0),
+                    prefer_codec: m.as_ref().map(|m| m.prefer_codec.clone()).unwrap_or_default(),
+                    added_at: m.as_ref().map(|m| m.added_at.clone()).unwrap_or_default(),
                     dest: t.dest.to_string_lossy().into_owned(),
                     state: state.to_string(),
                     error,
@@ -149,6 +185,16 @@ impl DownloadManager {
 
     pub fn retry(&self, id: u64) -> bool {
         self.queue.retry(id)
+    }
+
+    /// 移除一条终态任务记录。
+    pub fn remove(&self, id: u64) -> bool {
+        if self.queue.remove(id) {
+            self.meta.lock().unwrap().remove(&id);
+            true
+        } else {
+            false
+        }
     }
 
     /// 等待任意任务状态/进度变化（事件驱动推送用）。
@@ -272,6 +318,8 @@ async fn run_gui_download(
     let GuiJob {
         bvid,
         cid,
+        cid_cell,
+        kind_label: _,
         ctx,
         template,
         folder,
@@ -301,6 +349,8 @@ async fn run_gui_download(
     if real_cid == 0 {
         anyhow::bail!("{bvid}: 无法获取视频 cid");
     }
+    // 回写真实 cid：任务列表的 CID 字段从「—」变为实际值
+    *cid_cell.lock().unwrap() = real_cid;
 
     let style = NameStyle {
         template: template.clone(),
@@ -333,8 +383,21 @@ async fn run_gui_download(
 
     // 临时文件放输出根目录：中途失败不在归档文件夹留垃圾
     tokio::fs::create_dir_all(base_dir).await?;
-    let tmp_video = base_dir.join(format!(".bili-{bvid}-{real_cid}-video.m4s"));
-    let tmp_audio = base_dir.join(format!(".bili-{bvid}-{real_cid}-audio.m4s"));
+    // 临时文件名带真实画质与编码：中途改设置/换画质不会复用另一条流的残留分片
+    let codec_tag: String = video
+        .codecs
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect();
+    let codec_tag = if codec_tag.is_empty() { "auto".to_string() } else { codec_tag };
+    let tmp_video = base_dir.join(format!(
+        ".bili-{bvid}-{real_cid}-{}-{codec_tag}-video.m4s",
+        video.quality
+    ));
+    let tmp_audio = base_dir.join(format!(
+        ".bili-{bvid}-{real_cid}-{}-audio.m4s",
+        audio.as_ref().map(|a| a.quality).unwrap_or(0)
+    ));
 
     let dl = Downloader::new()?;
     let (video_url, v_total) = pick_reachable(&dl, &video, &tmp_video).await?;
@@ -348,6 +411,7 @@ async fn run_gui_download(
     let opts = DownloadOptions::new(&video_url, &tmp_video)
         .referer(REFERER)
         .user_agent(UA)
+        .concurrent(cfg.concurrency as usize)
         .cancellable(cancel.clone());
     let rep = reporter.clone();
     let v_size = dl
@@ -364,6 +428,7 @@ async fn run_gui_download(
             let opts = DownloadOptions::new(&audio_url, &tmp_audio)
                 .referer(REFERER)
                 .user_agent(UA)
+                .concurrent(cfg.concurrency as usize)
                 .cancellable(cancel.clone());
             let rep = reporter.clone();
             let base = v_size;

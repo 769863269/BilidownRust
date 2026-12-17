@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"BilidownRust 主窗口能力：核心默认权限（含 core:event:default 的 listen/unlisten/emit）","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"BilidownRust 主窗口能力：核心默认权限（含 core:event:default 的 listen/unlisten/emit）","local":true,"windows":["main"],"permissions":["core:default","dialog:default"]}}

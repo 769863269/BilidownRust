@@ -29,6 +29,12 @@ export interface ParseResult {
 export interface TaskDto {
   id: number;
   title: string;
+  bvid: string;
+  cid: number;
+  kind: string;
+  prefer_qn: number;
+  prefer_codec: string;
+  added_at: string;
   dest: string;
   state: string; // queued | running | paused | done | cancelled | failed
   error: string | null;

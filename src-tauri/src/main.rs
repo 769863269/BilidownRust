@@ -1,7 +1,7 @@
 // Bilidown Rust GUI 后端（Tauri 2）
 //
 // 命令一览：
-// - 解析/下载：parse_video / download_start / dl_list / dl_pause / dl_resume / dl_cancel / dl_retry
+// - 解析/下载：parse_video / download_start / dl_list / dl_pause / dl_resume / dl_cancel / dl_retry / dl_remove
 // - 账号：login_generate / login_poll / whoami / logout
 // - 设置：get_settings / set_setting
 // - 历史：history_list / history_export / history_import / open_path
@@ -225,6 +225,8 @@ async fn download_start(
     let job = GuiJob {
         bvid,
         cid,
+        cid_cell: Arc::new(std::sync::Mutex::new(cid)),
+        kind_label: kind.label().to_string(),
         ctx,
         template,
         folder: cfg.folder_template.clone(),
@@ -273,6 +275,11 @@ async fn dl_retry(
     id: u64,
 ) -> Result<bool, String> {
     Ok(state.retry(id))
+}
+
+#[tauri::command]
+fn dl_remove(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
+    state.remove(id)
 }
 
 // ---------- 账号 ----------
@@ -527,7 +534,7 @@ fn history_export(dest: Option<String>) -> Result<String, String> {
         return Err("没有可导出的记录（历史为空）".into());
     }
     let dest = match dest {
-        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        Some(p) if !p.trim().is_empty() => absolutize(p.trim())?,
         _ => {
             let ts = chrono::Local::now().format("%Y-%m-%d %H%M%S");
             desktop_dir().join(format!("bilidown_export_{ts}.bilidownexport"))
@@ -545,30 +552,98 @@ fn history_export(dest: Option<String>) -> Result<String, String> {
 /// 导入原版 `.bilidownexport`（按 vid 去重），返回新增条数。
 #[tauri::command]
 fn history_import(path: String) -> Result<usize, String> {
+    let path = absolutize(path.trim())?;
     let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取文件失败（{path}）: {e}"))?;
+        .map_err(|e| format!("读取文件失败（{}）: {e}", path.display()))?;
     let incoming = bili_store::import_bilidown(&text).map_err(|e| format!("{e:#}"))?;
     let mut h = History::load().map_err(|e| format!("{e:#}"))?;
     h.merge(incoming).map_err(|e| format!("{e:#}"))
 }
 
-/// 用资源管理器打开路径（文件则打开所在目录）。
+/// 用资源管理器打开路径（文件则在所在目录选中该文件）。
+///
+/// 用 ShellExecuteW 而不是 `std::process::Command("explorer")`：
+/// - `/select,"<path>"` 必须原样进入 explorer 的命令行。Command 会把含空格的
+///   整个参数再包一层引号（`"/select,C:\a b\x.mp4"`），explorer 解析失败时
+///   不会报错，而是退回默认文件夹（用户看到"点了没反应/打开错目录"）。
+/// - ShellExecuteW 的 lpParameters 是原始参数字符串，写什么 explorer 就收到什么。
 #[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    let target = if p.is_file() {
-        p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
-    } else {
-        p
-    };
-    if !target.exists() {
-        return Err(format!("路径不存在: {}", target.display()));
+    let p = absolutize(&path)?;
+    if !p.exists() {
+        return Err(format!("路径不存在: {}", p.display()));
     }
-    std::process::Command::new("explorer")
-        .arg(&target)
-        .spawn()
-        .map_err(|e| format!("打开失败: {e}"))?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let explorer = std::env::var("SystemRoot")
+            .map(|r| format!("{r}\\explorer.exe"))
+            .unwrap_or_else(|_| "explorer.exe".into());
+
+        // 1) 直接创建 explorer 进程（CreateProcess，不经过 ShellExecute）。
+        // 文件必须用 raw_arg 保留 /select,"<path>" 的原始形态；目录用 arg
+        // 让 std 按需要加引号（explorer 对「只有路径」的引号是标准解析的）。
+        let spawn_result = if p.is_file() {
+            std::process::Command::new(&explorer)
+                .raw_arg(format!("/select,\"{}\"", p.display()))
+                .spawn()
+        } else {
+            std::process::Command::new(&explorer).arg(&p).spawn()
+        };
+        let spawn_error = match spawn_result {
+            Ok(mut child) => {
+                // 不等待窗口生命周期；只回收 explorer 的启动进程。
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+
+        // 2) 兜底：在独立线程里用 ShellExecuteW。独立线程避免 WebView2 调用
+        // 线程上的令牌/COM 状态影响 Shell 调用；lpParameters 是原始参数字符串。
+        let target = p.clone();
+        let shell_code = std::thread::spawn(move || -> Result<isize, String> {
+            use windows::core::{HSTRING, PCWSTR};
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let operation = HSTRING::from("open");
+            let result = if target.is_file() {
+                let file = HSTRING::from("explorer.exe");
+                let params = HSTRING::from(format!("/select,\"{}\"", target.display()));
+                unsafe { ShellExecuteW(None, &operation, &file, &params, None, SW_SHOWNORMAL) }
+            } else {
+                let file = HSTRING::from(target.as_os_str().to_string_lossy().as_ref());
+                unsafe { ShellExecuteW(None, &operation, &file, PCWSTR::null(), None, SW_SHOWNORMAL) }
+            };
+            Ok(result.0 as isize)
+        })
+        .join()
+        .map_err(|_| "Shell 线程异常退出".to_string())?;
+
+        match shell_code {
+            Ok(code) if code > 32 => Ok(()),
+            Ok(code) => Err(format!(
+                "打开失败（explorer 启动: {spawn_error}；ShellExecute 返回值 {code}）"
+            )),
+            Err(e) => Err(format!("打开失败（explorer 启动: {spawn_error}；{e}）")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("当前平台不支持".into())
+    }
+}
+
+/// 把用户/对话框来的路径规整为绝对路径并去掉首尾引号与空白。
+fn absolutize(raw: &str) -> Result<PathBuf, String> {
+    let cleaned = raw.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        return Err("路径为空".into());
+    }
+    std::path::absolute(cleaned).map_err(|e| format!("路径无效（{cleaned}）: {e}"))
 }
 
 /// 前端挂载完成后调用：显示主窗口。
@@ -582,6 +657,7 @@ fn ui_ready(window: tauri::WebviewWindow) -> Result<(), String> {
 fn main() {
     let mgr = Arc::new(DownloadManager::new());
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(mgr.clone())
         .invoke_handler(tauri::generate_handler![
             parse_video,
@@ -591,6 +667,7 @@ fn main() {
             dl_resume,
             dl_cancel,
             dl_retry,
+            dl_remove,
             login_generate,
             login_poll,
             whoami,

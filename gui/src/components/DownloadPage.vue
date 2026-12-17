@@ -1,12 +1,12 @@
 <script setup lang="ts">
 // 下载页：解析 BV/链接 → 解析卡片 → 分P/合集勾选 → 画质/编码 → 提交下载
 
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { ParseResult } from "../types";
 import { fmtDur, fmtTime, notify } from "../shared";
 
-const emit = defineEmits<{ submitted: [] }>();
+const emit = defineEmits<{ submitted: []; openSettings: [] }>();
 
 const bvInput = ref("");
 const parsing = ref(false);
@@ -15,6 +15,16 @@ const info = ref<ParseResult | null>(null);
 const checked = ref<Set<number>>(new Set());
 const preferQn = ref<number>(0); // 0 = 跟随设置
 const preferCodec = ref<string>(""); // 空 = 跟随设置
+const outputDir = ref<string>("");
+
+async function loadOutputDir() {
+  try {
+    const s = await invoke<{ items: { key: string; value: string }[] }>("get_settings");
+    outputDir.value = s.items.find(i => i.key === "output_dir")?.value ?? "";
+  } catch { /* 读取失败时保留旧值，不打扰用户 */ }
+}
+onMounted(loadOutputDir);
+defineExpose({ loadOutputDir });
 
 const allChecked = computed(() =>
   info.value ? info.value.items.every(it => checked.value.has(it.index)) : false
@@ -99,6 +109,10 @@ async function submitDownloads() {
       </button>
     </div>
     <p v-if="parseErr" class="error">{{ parseErr }}</p>
+    <div class="row save-location-row">
+      <span class="sub dim">保存位置：{{ outputDir || "默认（程序目录下的 Downloads）" }}</span>
+      <button class="ghost small" @click="emit('openSettings')">更改保存位置</button>
+    </div>
 
     <div v-if="info" class="card">
       <div class="card-head">
@@ -127,9 +141,9 @@ async function submitDownloads() {
           编码
           <select v-model="preferCodec">
             <option value="">自动</option>
-            <option value="avc">H.264 (AVC)</option>
-            <option value="hevc">H.265 (HEVC)</option>
-            <option value="av1">AV1</option>
+            <option value="avc1">H.264 (avc1)</option>
+            <option value="hev1">H.265 (hev1)</option>
+            <option value="av01">AV1 (av01)</option>
           </select>
         </label>
         <label class="check-all">
