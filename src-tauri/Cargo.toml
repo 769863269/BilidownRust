@@ -8,6 +8,13 @@ default-run = "bilidown-gui"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# 生产构建：把 gui/dist 内嵌进 exe，不走 devUrl（localhost:1420）。
+# 未启用时 tauri 一律按 dev 模式加载 devUrl，release 也会显示"localhost 拒绝连接"。
+# 本项目不使用 tauri dev（前端改动走 pnpm build 后 cargo build），因此默认开启。
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }

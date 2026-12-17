@@ -65,8 +65,10 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ## 🏗 工程备注
 
-- 构建：`cargo build --workspace --profile release`（debug 走 `cargo build`）
-- GUI dev：`gui/` 下 `pnpm dev`，`src-tauri` `cargo run`（devUrl localhost:5173）
+- 构建：先 `cd gui && pnpm run build`（产出 `gui/dist`，会被内嵌进 exe），再 `cargo build --workspace --profile release`
+- 前端嵌入：`src-tauri/Cargo.toml` 默认开启 `custom-protocol = ["tauri/custom-protocol"]`，所以 debug/release 都直接加载内嵌的 `gui/dist`，**不需要** vite dev server（之前 debug/release 均显示"localhost 拒绝连接"就是该 feature 未启用的根因）
+- 调试用的 `cargo build`（debug）产物带控制台窗口；对外请用 release 产物 `target\release\bilidown-gui.exe`（`windows_subsystem = "windows"`，无终端）
+- GUI dev：如需热更新，`src-tauri` 用 `cargo run --no-default-features`（这时才走 devUrl `http://localhost:1420`），并在 `gui/` 下 `pnpm run dev`
 - 打包：`tools\package.ps1`（需先杀 bilidown-gui 进程；脚本带 BOM）
 - 测试：`cargo test --workspace`（139 个）
 - git 陷阱：`src-tauri/gen/`、`*.recovered`、`debug.log`、截图与 release 产物均不入库
