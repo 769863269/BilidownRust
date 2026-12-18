@@ -9,6 +9,7 @@ import TasksPage from "./components/TasksPage.vue";
 import LoginPage from "./components/LoginPage.vue";
 import SettingsPage from "./components/SettingsPage.vue";
 import HistoryPage from "./components/HistoryPage.vue";
+import ToolsPage from "./components/ToolsPage.vue";
 import { notify, notice, noticeOk, setupTasks, tasks } from "./shared";
 import type { TaskDto } from "./types";
 import type { TabKey } from "./types";
@@ -55,6 +56,7 @@ watch(tab, t => {
         <button :class="{ active: tab === 'login' }" @click="switchTab('login')">账号</button>
         <button :class="{ active: tab === 'settings' }" @click="switchTab('settings')">设置</button>
         <button :class="{ active: tab === 'history' }" @click="switchTab('history')">已下载</button>
+        <button :class="{ active: tab === 'tools' }" @click="switchTab('tools')">工具</button>
       </nav>
     </header>
 
@@ -66,6 +68,7 @@ watch(tab, t => {
       <LoginPage v-show="tab === 'login'" ref="loginPage" />
       <SettingsPage v-show="tab === 'settings'" ref="settingsPage" />
       <HistoryPage v-show="tab === 'history'" ref="historyPage" />
+      <ToolsPage v-show="tab === 'tools'" />
     </main>
   </div>
 </template>

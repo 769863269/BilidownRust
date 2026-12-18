@@ -697,10 +697,29 @@ async fn run_gui_download(
             if a_size > 0 { salvaged_a.display().to_string() } else { "-".into() }
         );
     }
+    // 附加导出（原版任务栈里的「无声视频」「音频 MP3」）：在主文件混流成功后
+    // 由临时裸流导出；失败只警告，不影响已完成的混流产物。
+    if cfg.save_video_only {
+        let silent_dest = out_dir.join(format!("{stem}.video.m4s"));
+        if let Err(e) = tokio::fs::copy(&tmp_video, &silent_dest).await {
+            eprintln!("⚠️ 无声视频导出失败: {e}");
+        }
+    }
+    if cfg.save_audio && a_size > 0 {
+        let mp3_dest = out_dir.join(format!("{stem}.mp3"));
+        match Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path))) {
+            Ok(muxer) => {
+                if let Err(e) = muxer.extract_audio(&tmp_audio, &mp3_dest, |_| {}).await {
+                    eprintln!("⚠️ MP3 音频导出失败: {e:#}");
+                }
+            }
+            Err(e) => eprintln!("⚠️ MP3 音频导出失败（缺少 ffmpeg）: {e:#}"),
+        }
+    }
     tokio::fs::remove_file(&tmp_video).await.ok();
     tokio::fs::remove_file(&tmp_audio).await.ok();
 
-    // 附加内容（封面/NFO/弹幕），与 CLI save_sidecar 一致；单项失败只警告
+    // 附加内容（封面/NFO/弹幕/字幕），与 CLI save_sidecar 一致；单项失败只警告
     if cfg.save_cover && !cover_url.trim().is_empty() {
         let cover_dest = out_dir.join(format!("{stem}.jpg"));
         let url = bili_content::normalize_cover_url(cover_url);
@@ -708,7 +727,7 @@ async fn run_gui_download(
             eprintln!("⚠️ 封面下载失败: {e:#}");
         }
     }
-    if cfg.write_nfo || cfg.save_danmaku {
+    if cfg.write_nfo || cfg.save_danmaku || cfg.save_danmaku_xml || cfg.save_subtitle {
         // 附加内容需要完整视频信息（NFO）与 cid（弹幕），按需补拉
         match client.get_video_info(bvid).await {
             Ok(info) => {
@@ -718,30 +737,51 @@ async fn run_gui_download(
                         eprintln!("⚠️ NFO 写入失败: {e:#}");
                     }
                 }
-                if cfg.save_danmaku {
+                if cfg.save_danmaku || cfg.save_danmaku_xml {
                     let xml_dest = out_dir.join(format!("{stem}.xml"));
                     match bili_content::download_danmaku(info.cid, &xml_dest).await {
                         Ok(n) if n > 0 => {
-                            // XML 转成可挂载的 ASS 字幕，XML 用完即删（与 CLI 一致）
-                            match tokio::fs::read_to_string(&xml_dest).await {
-                                Ok(text) => {
-                                    match bili_content::parse_danmaku_xml(&text) {
-                                        Ok(danmakus) => {
-                                            let ass = bili_content::danmaku_to_ass(&danmakus);
-                                            let ass_dest = out_dir.join(format!("{stem}.ass"));
-                                            if let Err(e) = tokio::fs::write(&ass_dest, ass).await {
-                                                eprintln!("⚠️ ASS 弹幕写入失败: {e}");
+                            if cfg.save_danmaku {
+                                // XML 转成可挂载的 ASS 字幕
+                                match tokio::fs::read_to_string(&xml_dest).await {
+                                    Ok(text) => {
+                                        match bili_content::parse_danmaku_xml(&text) {
+                                            Ok(danmakus) => {
+                                                let ass = bili_content::danmaku_to_ass(&danmakus);
+                                                let ass_dest = out_dir.join(format!("{stem}.ass"));
+                                                if let Err(e) = tokio::fs::write(&ass_dest, ass).await {
+                                                    eprintln!("⚠️ ASS 弹幕写入失败: {e}");
+                                                }
                                             }
+                                            Err(e) => eprintln!("⚠️ 弹幕 XML 解析失败: {e:#}"),
                                         }
-                                        Err(e) => eprintln!("⚠️ 弹幕 XML 解析失败: {e:#}"),
                                     }
-                                    tokio::fs::remove_file(&xml_dest).await.ok();
+                                    Err(e) => eprintln!("⚠️ 读取弹幕 XML 失败: {e}"),
                                 }
-                                Err(e) => eprintln!("⚠️ 读取弹幕 XML 失败: {e}"),
+                            }
+                            // 只有不要求保留 XML 时才删除中间文件
+                            if !cfg.save_danmaku_xml {
+                                tokio::fs::remove_file(&xml_dest).await.ok();
                             }
                         }
                         Ok(_) => {}
                         Err(e) => eprintln!("⚠️ 弹幕下载失败: {e:#}"),
+                    }
+                }
+                if cfg.save_subtitle {
+                    // CC 字幕需要登录 Cookie；存在多语种时每个语种各存一份
+                    match client.get_subtitles(bvid, real_cid).await {
+                        Ok(tracks) if !tracks.is_empty() => {
+                            for t in tracks {
+                                let lan = if t.lan.trim().is_empty() { "sub".to_string() } else { t.lan.trim().to_string() };
+                                let srt_dest = out_dir.join(format!("{stem}.{lan}.srt"));
+                                if let Err(e) = bili_content::download_subtitle_as_srt(&t.subtitle_url, &srt_dest).await {
+                                    eprintln!("⚠️ 字幕下载失败（{}）: {e:#}", t.lan_doc);
+                                }
+                            }
+                        }
+                        Ok(_) => eprintln!("⚠️ 未获取到字幕（可能需要登录或视频没有 CC 字幕）"),
+                        Err(e) => eprintln!("⚠️ 字幕列表获取失败: {e:#}"),
                     }
                 }
             }

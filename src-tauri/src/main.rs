@@ -9,7 +9,7 @@
 
 mod download;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -675,6 +675,63 @@ fn confirm_close(active: usize, paused: usize) -> bool {
     }
 }
 
+// ---------- 工具：手动混流 / 音频转 MP3（补 mix 入口） ----------
+
+#[tauri::command]
+async fn mix_files(video: String, audio: String, output: String) -> Result<String, String> {
+    let v = absolutize(&video).map_err(|e| format!("{e:#}"))?;
+    let a = absolutize(&audio).map_err(|e| format!("{e:#}"))?;
+    let out = absolutize(&output).map_err(|e| format!("{e:#}"))?;
+    if !v.is_file() {
+        return Err(format!("视频文件不存在：{}", v.display()));
+    }
+    if !a.is_file() {
+        return Err(format!("音频文件不存在：{}", a.display()));
+    }
+    if out == v || out == a {
+        // 与 CLI mix 一致：输出不能等于任一输入，避免覆盖源文件
+        return Err("输出文件不能与输入相同（会覆盖源文件）".into());
+    }
+    if let Some(parent) = out.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建输出目录失败：{e}"))?;
+    }
+    let (cfg, _) = Config::load_robust().unwrap_or_default();
+    let muxer = downloader::Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path)))
+        .map_err(|e| format!("{e:#}"))?;
+    muxer
+        .mux(&v, Some(&a), &out, |_| {})
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(out.display().to_string())
+}
+
+#[tauri::command]
+async fn extract_audio_file(input: String, output: String) -> Result<String, String> {
+    let src = absolutize(&input).map_err(|e| format!("{e:#}"))?;
+    let out = absolutize(&output).map_err(|e| format!("{e:#}"))?;
+    if !src.is_file() {
+        return Err(format!("输入文件不存在：{}", src.display()));
+    }
+    if out == src {
+        return Err("输出文件不能与输入相同（会覆盖源文件）".into());
+    }
+    if let Some(parent) = out.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建输出目录失败：{e}"))?;
+    }
+    let (cfg, _) = Config::load_robust().unwrap_or_default();
+    let muxer = downloader::Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path)))
+        .map_err(|e| format!("{e:#}"))?;
+    muxer
+        .extract_audio(&src, &out, |_| {})
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(out.display().to_string())
+}
+
 fn main() {
     let mgr = Arc::new(DownloadManager::new());
     tauri::Builder::default()
@@ -713,6 +770,8 @@ fn main() {
             history_export,
             history_import,
             open_path,
+            mix_files,
+            extract_audio_file,
             ui_ready
         ])
         .setup(move |app| {

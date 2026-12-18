@@ -56,4 +56,4 @@ export interface RecordDto {
 }
 export interface HistoryListDto { total: number; path: string; records: RecordDto[] }
 
-export type TabKey = "download" | "tasks" | "login" | "settings" | "history";
+export type TabKey = "download" | "tasks" | "login" | "settings" | "history" | "tools";

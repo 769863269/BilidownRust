@@ -18,13 +18,17 @@ const CONFIG_KEYS_HINT: Record<string, string> = {
   write_nfo: "是否为每个视频写入 NFO 元数据",
   save_cover: "是否保存封面图片",
   save_danmaku: "是否保存弹幕（ASS 字幕）",
+  save_danmaku_xml: "是否额外保留弹幕 XML 原文件（不删中间文件）",
+  save_audio: "是否从音频流额外导出 MP3（需 ffmpeg）",
+  save_video_only: "是否额外保存无声视频（原始视频流 .m4s，无需 ffmpeg）",
+  save_subtitle: "是否保存 CC 字幕为 SRT（需要登录；每个语种各存一份）",
   engine: "当前仅内置 Rust 引擎（native），支持分片多线程与断点续传",
   ffmpeg_path: "ffmpeg 可执行文件路径；留空 = 自动探测 PATH 与常见位置",
 };
 
 const GROUPS: { title: string; hint?: string; keys: string[] }[] = [
   { title: "保存位置与画质", keys: ["output_dir", "prefer_qn", "prefer_codec", "concurrency"] },
-  { title: "命名与附加文件", keys: ["file_template", "folder_template", "on_conflict", "write_nfo", "save_cover", "save_danmaku"] },
+  { title: "命名与附加文件", keys: ["file_template", "folder_template", "on_conflict", "write_nfo", "save_cover", "save_audio", "save_video_only", "save_danmaku", "save_danmaku_xml", "save_subtitle"] },
   { title: "下载引擎", keys: ["engine", "ffmpeg_path"] },
 ];
 
@@ -45,7 +49,7 @@ const CONFLICT_OPTIONS: { value: string; label: string }[] = [
 const ENGINE_OPTIONS: { value: string; label: string }[] = [
   { value: "native", label: "内置引擎（native）" },
 ];
-const BOOL_KEYS = new Set(["write_nfo", "save_cover", "save_danmaku"]);
+const BOOL_KEYS = new Set(["write_nfo", "save_cover", "save_danmaku", "save_danmaku_xml", "save_audio", "save_video_only", "save_subtitle"]);
 
 const SELECT_OPTIONS: Record<string, { value: string; label: string }[]> = {
   prefer_qn: QN_OPTIONS,

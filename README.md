@@ -86,7 +86,7 @@ B 站视频下载工具的**全新 Rust 重制版**（非原 Electron 项目修�
 
 | 项目 | 选择 |
 | --- | --- |
-| GUI | Tauri 2 + Vue 3 + TypeScript（已完成：下载 / 任务 / 账号 / 设置 / 已下载 五个页面） |
+| GUI | Tauri 2 + Vue 3 + TypeScript（已完成：下载 / 任务 / 账号 / 设置 / 已下载 / 工具 六个页面） |
 | 下载引擎 | 两套都做：**默认纯 Rust 自研**，设置可切换 aria2c |
 | 首个里程碑 | M0：工程骨架 + WBI 签名 + 链接解析 Demo |
 | 混流工具 | ffmpeg（`winget install Gyan.FFmpeg`，需加入 PATH） |
@@ -233,10 +233,13 @@ GUI 与 CLI 共用同一份 `config.json` / `history.jsonl`，位置规则与下
 
 ### 附加内容开关
 
-`setting save_cover 1` / `write_nfo 1` / `save_danmaku 1` 开启后，
-每次下载会在视频旁边产出同名 `.jpg` / `.nfo` / `.ass`。单项失败只警告，
-不影响已下好的视频。重名策略由 `setting on_conflict` 控制：
-`timestamp`（默认，加时间戳保留两份）或 `overwrite`。
+`setting save_cover 1` / `write_nfo 1` / `save_danmaku 1` / `save_danmaku_xml 1` /
+`save_audio 1` / `save_video_only 1` / `save_subtitle 1` 开启后，每次下载会在
+视频旁边产出同名 `.jpg` / `.nfo` / `.ass` / `.xml` / `.mp3` / `.video.m4s` /
+`.{语种}.srt`。单项失败只警告，不影响已下好的视频（字幕需要登录，MP3 与混流需
+ffmpeg）。GUI 可在「设置 → 命名与附加文件」调整这些开关；「工具」页提供手动
+混流（视频 + 音频 → mp4）与音视频转 MP3，用于 ffmpeg 缺失或需要补处理时兜底。
+重名策略由 `setting on_conflict` 控制：`timestamp`（默认，加时间戳保留两份）或 `overwrite`。
 
 `parse` 会依次：刷新 WBI key → 拉取视频信息 → 带签名调用 playurl → 打印 DASH 音视频流列表。
 这是验证"重制可行性"的关键路径：**只要它能列出画质/音质流，整个项目的技术地基就成立**。

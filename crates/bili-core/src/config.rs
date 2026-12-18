@@ -69,6 +69,18 @@ pub struct Config {
     /// 是否把弹幕转成 ASS 一并保存。
     #[serde(default)]
     pub save_danmaku: bool,
+    /// 是否额外保存弹幕 XML 原文件（不删中间文件）。
+    #[serde(default)]
+    pub save_danmaku_xml: bool,
+    /// 是否额外导出 MP3 音频（需 ffmpeg）。
+    #[serde(default)]
+    pub save_audio: bool,
+    /// 是否额外保存无声视频（原始视频流，无需 ffmpeg）。
+    #[serde(default)]
+    pub save_video_only: bool,
+    /// 是否额外保存 CC 字幕 SRT（需要登录态 Cookie）。
+    #[serde(default)]
+    pub save_subtitle: bool,
 }
 
 fn default_concurrency() -> usize {
@@ -101,6 +113,10 @@ impl Default for Config {
             write_nfo: false,
             save_cover: false,
             save_danmaku: false,
+            save_danmaku_xml: false,
+            save_audio: false,
+            save_video_only: false,
+            save_subtitle: false,
         }
     }
 }
@@ -319,6 +335,22 @@ impl Config {
                 self.save_danmaku = parse_bool(v);
                 true
             }
+            "save_danmaku_xml" => {
+                self.save_danmaku_xml = parse_bool(v);
+                true
+            }
+            "save_audio" => {
+                self.save_audio = parse_bool(v);
+                true
+            }
+            "save_video_only" => {
+                self.save_video_only = parse_bool(v);
+                true
+            }
+            "save_subtitle" => {
+                self.save_subtitle = parse_bool(v);
+                true
+            }
             _ => false,
         }
     }
@@ -340,6 +372,10 @@ impl Config {
             ("write_nfo", self.write_nfo.to_string()),
             ("save_cover", self.save_cover.to_string()),
             ("save_danmaku", self.save_danmaku.to_string()),
+            ("save_danmaku_xml", self.save_danmaku_xml.to_string()),
+            ("save_audio", self.save_audio.to_string()),
+            ("save_video_only", self.save_video_only.to_string()),
+            ("save_subtitle", self.save_subtitle.to_string()),
         ]
     }
 }
