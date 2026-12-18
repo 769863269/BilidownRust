@@ -25,6 +25,12 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .init();
 
+    // 全局网络设置：代理与下载限速（0 = 不限速）对所有命令生效。
+    if let Ok((cfg, _)) = Config::load_robust() {
+        bili_core::net::set_proxy(&cfg.proxy);
+        downloader::set_global_speed_limit(cfg.speed_limit_kib.saturating_mul(1024));
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
     // 全局旗标在任何命令之前拦截：--version/-V 与 --help/-h
@@ -1628,6 +1634,7 @@ async fn download_item_to(
     let opts = DownloadOptions::new(&video_url, &tmp_video)
         .referer(REFERER)
         .user_agent(UA)
+        .concurrent(cfg.concurrency.clamp(1, 16))
         .cancellable(cancel.clone());
     let rep = reporter.clone();
     let v_size = dl
@@ -1646,6 +1653,7 @@ async fn download_item_to(
             let opts = DownloadOptions::new(&audio_url, &tmp_audio)
                 .referer(REFERER)
                 .user_agent(UA)
+                .concurrent(cfg.concurrency.clamp(1, 16))
                 .cancellable(cancel.clone());
             let rep = reporter.clone();
             let base = v_size;
@@ -1847,9 +1855,11 @@ async fn pick_reachable(
 
 /// 下载单条流并打印进度（每 10% 一档）
 async fn download_stream(dl: &Downloader, url: &str, dest: &PathBuf) -> Result<u64> {
+    let (cfg, _) = Config::load_robust().unwrap_or_default();
     let opts = DownloadOptions::new(url, dest)
         .referer(REFERER)
-        .user_agent(UA);
+        .user_agent(UA)
+        .concurrent(cfg.concurrency.clamp(1, 16));
     let mut last_pct = 0u32;
     dl.download(opts, |p| {
         // checked_div 明确表达「总长度未知（分块传输）时百分比记为 0」

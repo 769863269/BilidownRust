@@ -161,14 +161,23 @@ impl DownloadManager {
     }
 
     fn with_tasks_file(tasks_file: PathBuf) -> Self {
+        // 同时运行的任务数上限取自设置（1..=8，默认 2；太高容易触发 B 站风控），
+        // 修改后由 `set_queue_concurrency` 即时调整。
+        let queue_concurrency = Config::load_robust()
+            .map(|(c, _)| c.queue_concurrency.clamp(1, 8))
+            .unwrap_or(2);
         Self {
-            // 并发 2：与 CLI 批量模式一致，太高会触发 B 站风控
-            queue: TaskQueue::new(2),
+            queue: TaskQueue::new(queue_concurrency),
             meta: Mutex::new(std::collections::HashMap::new()),
             persist_lock: Mutex::new(()),
             tracker: Mutex::new(PersistTracker::default()),
             tasks_file,
         }
+    }
+
+    /// 动态调整同时运行的任务数上限（设置页「同时下载的任务数」即时生效）。
+    pub fn set_queue_concurrency(&self, n: usize) {
+        self.queue.set_concurrency(n);
     }
 
     /// 提交任务；返回任务 id

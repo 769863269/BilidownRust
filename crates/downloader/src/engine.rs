@@ -9,8 +9,8 @@
 //! - 进度通过每 200ms 汇总各 `.part{i}` 文件大小之和得到，天然兼容重试与断点续传，速度按增量计算。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -50,6 +50,9 @@ pub struct DownloadOptions {
     pub extra_headers: Vec<(String, String)>,
     /// 取消标志：置为 true 后正在进行的下载会尽快中止（保留 .partN 便于续传）。
     pub cancel: Option<Arc<AtomicBool>>,
+    /// 全局下载限速（字节/秒，0 表示不限速）。多个分片 / 单连接共享同一份额度，
+    /// 即「整个任务」的合计速度不超过该值。
+    pub speed_limit_bps: u64,
 }
 
 impl DownloadOptions {
@@ -62,6 +65,7 @@ impl DownloadOptions {
             concurrent: DEFAULT_CONCURRENCY,
             extra_headers: Vec::new(),
             cancel: None,
+            speed_limit_bps: 0,
         }
     }
 
@@ -88,6 +92,12 @@ impl DownloadOptions {
     /// 绑定取消标志（M2-f 暂停/取消任务用）。
     pub fn cancellable(mut self, flag: Arc<AtomicBool>) -> Self {
         self.cancel = Some(flag);
+        self
+    }
+
+    /// 设置下载限速（字节/秒，0 表示不限速）。
+    pub fn speed_limit(mut self, bytes_per_sec: u64) -> Self {
+        self.speed_limit_bps = bytes_per_sec;
         self
     }
 
@@ -132,6 +142,69 @@ fn compute_parts(total: u64, n: usize) -> Vec<(u64, u64)> {
     out
 }
 
+/// 共享令牌桶限速器：同一限速器下的所有分片/单连接共享一份额度。
+///
+/// 取值模式允许「欠债」：一次取走超过当前余额的字节时先记负余额，
+/// 调用方按 `-余额 / 速率` 的时长等待，后续调用者也会看到这笔欠债并按顺序排队，
+/// 因此不会因为多连接并发而突破总速率。余额上限为 0.5 秒的额度，避免长时间空闲后突发。
+///
+/// 速率可在运行时修改（`set_rate`），全局限速器在设置页改动时更新。
+struct RateLimiter {
+    /// 字节/秒；0 = 不限速（acquire 直接返回）。
+    rate: AtomicU64,
+    state: StdMutex<(f64, Instant)>,
+}
+
+impl RateLimiter {
+    fn new(bytes_per_sec: u64) -> Self {
+        Self { rate: AtomicU64::new(bytes_per_sec), state: StdMutex::new((0.0, Instant::now())) }
+    }
+
+    fn set_rate(&self, bytes_per_sec: u64) {
+        self.rate.store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    /// 取走 `bytes` 的额度，返回需要等待的秒数（0 表示无需等待）。
+    fn take(&self, bytes: u64) -> f64 {
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return 0.0;
+        }
+        let rate = rate as f64;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let dt = now.duration_since(g.1).as_secs_f64();
+        g.1 = now;
+        // 余额上限 0.5 秒额度：避免长时间空闲后一次性突发。
+        g.0 = (g.0 + dt * rate).min(rate * 0.5);
+        g.0 -= bytes as f64;
+        if g.0 >= 0.0 {
+            0.0
+        } else {
+            -g.0 / rate
+        }
+    }
+
+    async fn acquire(&self, bytes: u64) {
+        let wait = self.take(bytes);
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+    }
+}
+
+/// 全局下载限速器：GUI/CLI 的「下载限速」设置通过 [`set_global_speed_limit`] 更新，
+/// 所有任务的所有流（视频 / 音频，多分片 / 单连接）共享同一份额度。
+fn global_limiter() -> Arc<RateLimiter> {
+    static GLOBAL: OnceLock<Arc<RateLimiter>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Arc::new(RateLimiter::new(0))).clone()
+}
+
+/// 设置全局下载限速（字节/秒；0 = 不限速）。对正在进行的下载也即时生效。
+pub fn set_global_speed_limit(bytes_per_sec: u64) {
+    global_limiter().set_rate(bytes_per_sec);
+}
+
 fn part_path(dest: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.part{}", dest.display(), index))
 }
@@ -162,9 +235,13 @@ pub struct Downloader {
 
 impl Downloader {
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-            .build()?;
+            ;
+        if let Some(p) = bili_core::net::proxy() {
+            builder = builder.proxy(reqwest::Proxy::all(&p)?);
+        }
+        let client = builder.build()?;
         Ok(Self { client })
     }
 
@@ -244,8 +321,16 @@ impl Downloader {
         }
         info!("资源大小 {total} 字节，Range 支持={supports_range}");
 
+        let limiter: Option<Arc<RateLimiter>> = if opts.speed_limit_bps > 0 {
+            Some(Arc::new(RateLimiter::new(opts.speed_limit_bps)))
+        } else {
+            Some(global_limiter())
+        };
+
         if !supports_range || total < MIN_MULTI_SIZE || opts.concurrent <= 1 {
-            return self.download_single(&opts, total, supports_range, &mut on_progress).await;
+            return self
+                .download_single(&opts, total, supports_range, &mut on_progress, limiter)
+                .await;
         }
 
         let max_by_size = (total / MIN_MULTI_SIZE).max(1) as usize;
@@ -325,8 +410,9 @@ impl Downloader {
             let headers = headers.clone();
             let url = url.clone();
             let cancel = cancel.clone();
+            let limiter = limiter.clone();
             set.spawn(async move {
-                Self::download_part(client, headers, &url, part, cancel).await
+                Self::download_part(client, headers, &url, part, cancel, limiter).await
             });
         }
         // 边等待分片完成，边把进度回调出去。任一分片失败立即中止其余分片并
@@ -376,6 +462,7 @@ impl Downloader {
         total: u64,
         supports_range: bool,
         on_progress: &mut F,
+        limiter: Option<Arc<RateLimiter>>,
     ) -> Result<u64>
     where
         F: FnMut(DownloadProgress) + Send,
@@ -447,6 +534,9 @@ impl Downloader {
                         bail!("下载已取消（临时文件保留，可续传）");
                     }
                     file.write_all(&chunk).await?;
+                    if let Some(l) = &limiter {
+                        l.acquire(chunk.len() as u64).await;
+                    }
                     downloaded += chunk.len() as u64;
                     let elapsed = start.elapsed().as_secs_f64();
                     on_progress(DownloadProgress {
@@ -494,6 +584,7 @@ impl Downloader {
         url: &str,
         part: Part,
         cancel: Option<Arc<AtomicBool>>,
+        limiter: Option<Arc<RateLimiter>>,
     ) -> Result<u64> {
         let expected = part.expected();
         let cancelled = || {
@@ -557,6 +648,9 @@ impl Downloader {
                         bail!("分片 {} 已取消", part.index);
                     }
                     file.write_all(&chunk).await?;
+                    if let Some(l) = &limiter {
+                        l.acquire(chunk.len() as u64).await;
+                    }
                     wrote += chunk.len() as u64;
                 }
                 file.flush().await?;
@@ -637,6 +731,17 @@ mod tests {
         // 超时要远大于正常 chunk 间隔（<1s），远小于整体分片重试预算；
         // 太小会误杀慢速连接，太大会让 CDN 卡死时用户等太久。
         assert_eq!(CHUNK_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn rate_limiter_waits_for_budget() {
+        let l = RateLimiter::new(1000); // 1000 B/s
+        // 首次取 500B：余额 0 → 欠 500B，等待约 0.5s
+        let w = l.take(500);
+        assert!((w - 0.5).abs() < 0.05, "w={w}");
+        // 多连接并发场景：再取 500B 时欠债叠加 → 约 1.0s，合计速率仍不超过 1000 B/s
+        let w2 = l.take(500);
+        assert!((w2 - 1.0).abs() < 0.1, "w2={w2}");
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod config;
 pub mod holiday;
 pub mod models;
 pub mod naming;
+pub mod net;
 pub mod plan;
 pub mod user_error;
 pub mod wbi;

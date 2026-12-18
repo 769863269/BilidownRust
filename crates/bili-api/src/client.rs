@@ -54,10 +54,13 @@ impl BiliClient {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(UA));
         headers.insert(REFERER, HeaderValue::from_static("https://www.bilibili.com/"));
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
-            .cookie_store(true)
-            .build()?;
+            .cookie_store(true);
+        if let Some(p) = bili_core::net::proxy() {
+            builder = builder.proxy(reqwest::Proxy::all(&p)?);
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
             wbi: None,

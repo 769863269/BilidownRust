@@ -3,6 +3,5 @@
 pub mod engine;
 pub mod mux;
 
-pub use engine::{DownloadOptions, DownloadProgress, Downloader};
+pub use engine::{set_global_speed_limit, DownloadOptions, DownloadProgress, Downloader};
 pub use mux::{container_for_codec, find_ffmpeg, MuxEvent, Muxer, VideoContainer};
-

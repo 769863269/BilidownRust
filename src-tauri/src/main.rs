@@ -2,7 +2,7 @@
 //
 // 命令一览：
 // - 解析/下载：parse_video / download_start / dl_list / dl_pause / dl_resume / dl_cancel / dl_retry / dl_remove
-// - 账号：login_generate / login_poll / whoami / logout
+// - 账号：login_generate / login_poll / import_cookie / whoami / logout
 // - 设置：get_settings / set_setting
 // - 历史：history_list / history_export / history_import / open_path
 // - 更新：check_update / open_url
@@ -441,6 +441,59 @@ fn logout() -> Result<(), String> {
     Ok(())
 }
 
+/// 把用户粘贴的 Cookie 文本规整成单行 `k=v; k=v` 形式。
+///
+/// 浏览器里整行复制通常带 `Cookie:` 前缀或换行，直接塞进 Cookie 请求头会非法。
+fn normalize_cookie_text(raw: &str) -> Result<String, String> {
+    let mut pairs: Vec<String> = Vec::new();
+    let mut has_sess = false;
+    for piece in raw.split(|c| c == ';' || c == '\n' || c == '\r') {
+        let p = piece.trim();
+        let p = p
+            .strip_prefix("Cookie:")
+            .or_else(|| p.strip_prefix("cookie:"))
+            .unwrap_or(p)
+            .trim();
+        let Some((name, value)) = p.split_once('=') else { continue };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name == "SESSDATA" && !value.is_empty() {
+            has_sess = true;
+        }
+        pairs.push(format!("{name}={value}"));
+    }
+    if !has_sess {
+        return Err("未找到 SESSDATA：请复制 B 站登录后的完整 Cookie 请求头（浏览器开发者工具 → Network → 请求头 → Cookie）".into());
+    }
+    Ok(pairs.join("; "))
+}
+
+/// 导入 Cookie 登录：校验通过后写入配置，返回账号信息。
+#[tauri::command]
+async fn import_cookie(cookie: String) -> Result<MeDto, String> {
+    let normalized = normalize_cookie_text(&cookie)?;
+    let mut client = BiliClient::new().map_err(|e| fail_display("导入 Cookie", e))?;
+    client.set_cookie(normalized.clone());
+    match client.get_nav().await.map_err(|e| fail_display("校验 Cookie", e))? {
+        Some(nav) => {
+            let mut cfg = Config::load_robust().map_err(|e| fail("保存登录配置", e))?.0;
+            cfg.set_login(&normalized, nav.mid);
+            cfg.save_robust().map_err(|e| fail("保存登录配置", e))?;
+            Ok(MeDto {
+                logged_in: true,
+                uid: nav.mid,
+                uname: nav.uname,
+                is_vip: nav.is_vip,
+                level: nav.level,
+            })
+        }
+        None => Err("Cookie 无效或已失效（B 站登录校验未通过）".into()),
+    }
+}
+
 // ---------- 设置 ----------
 
 #[derive(Debug, Serialize)]
@@ -475,14 +528,28 @@ fn get_settings() -> Result<SettingsDto, String> {
     })
 }
 
-/// 设置单项（白名单校验在 Config::set_setting）。
+/// 设置单项（白名单校验在 Config::set_setting），并即时应用网络/队列相关设置。
 #[tauri::command]
-fn set_setting(key: String, value: String) -> Result<(), String> {
+fn set_setting(
+    key: String,
+    value: String,
+    state: tauri::State<'_, Arc<DownloadManager>>,
+) -> Result<(), String> {
     let (mut cfg, path) = Config::load_robust().map_err(|e| fail("保存设置", e))?;
     if !cfg.set_setting(&key, &value) {
         return Err(format!("无法设置 {key}={value}：键不存在或值非法"));
     }
     cfg.save_to(&path).map_err(|e| fail("保存设置", e))?;
+    // 即时生效（不必重启）：代理写入全局网络设置，限速写入全局令牌桶，
+    // 队列并发直接调整任务队列闸门。
+    match key.as_str() {
+        "proxy" => bili_core::net::set_proxy(&cfg.proxy),
+        "speed_limit_kib" => {
+            downloader::set_global_speed_limit(cfg.speed_limit_kib.saturating_mul(1024))
+        }
+        "queue_concurrency" => state.set_queue_concurrency(cfg.queue_concurrency),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -834,6 +901,11 @@ async fn extract_audio_file(input: String, output: String) -> Result<String, Str
 
 fn main() {
     logging::init();
+    // 启动时就应用代理与全局下载限速（配置可能来自上次会话）。
+    if let Ok((cfg, _)) = Config::load_robust() {
+        bili_core::net::set_proxy(&cfg.proxy);
+        downloader::set_global_speed_limit(cfg.speed_limit_kib.saturating_mul(1024));
+    }
     let mgr = Arc::new(DownloadManager::new());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -863,6 +935,7 @@ fn main() {
             dl_remove,
             login_generate,
             login_poll,
+            import_cookie,
             whoami,
             logout,
             get_settings,
@@ -933,4 +1006,21 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::normalize_cookie_text;
+
+    #[test]
+    fn cookie_normalizes_whitespace_and_prefix() {
+        let raw = "Cookie: SESSDATA=abc%2C123; bili_jct=xyz\r\nDedeUserID=42";
+        let out = normalize_cookie_text(raw).unwrap();
+        assert_eq!(out, "SESSDATA=abc%2C123; bili_jct=xyz; DedeUserID=42");
+    }
+
+    #[test]
+    fn cookie_requires_sessdata() {
+        assert!(normalize_cookie_text("bili_jct=xyz").is_err());
+    }
 }

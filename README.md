@@ -118,6 +118,8 @@ bili-cli login                  # 终端显示二维码，手机 B 站扫码
 bili-cli whoami                 # 查看当前登录用户 + 大会员状态
 bili-cli logout                 # 清除本地 Cookie（保留其它设置）
 
+# GUI 账号页同样支持「Cookie 登录（备用）」：粘贴浏览器中 bilibili.com 请求头的完整 Cookie 整行
+
 bili-cli download BV1xx --qn 120 --codec hev1   # 指定 4K + HEVC
 bili-cli download BV1xx ./out                   # 输出到指定目录
 ```
@@ -170,6 +172,9 @@ bili-cli download BV13RCCzqEUX ./downloads --pages 1 --dry-run   # 只预览文�
 bili-cli setting
 bili-cli setting file_template "%upnn%/%title%"
 bili-cli setting concurrency 4
+bili-cli setting queue_concurrency 2     # 同时运行的任务数上限（1–8）
+bili-cli setting speed_limit_kib 1024    # 全局总限速 KiB/s（所有任务与分片共用；0=不限速）
+bili-cli setting proxy http://127.0.0.1:7890   # HTTP/SOCKS 代理；留空=直连
 
 # 工具与数据（M6）
 bili-cli history                      # 最近 50 条下载记录
@@ -192,8 +197,9 @@ bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-
   **多选批量**暂停/继续/取消/重试/移除记录、展开详情（任务 ID、BV、CID、类型、输出路径）、
   打开输出目录（幂等，连点只开一个窗口）。失败信息经分类后显示在任务卡片上（附原始详情），
   完整错误链写入运行日志。布局设计说明见 [docs/tasks-list-design.md](docs/tasks-list-design.md)。
-- **账号**页：B 站扫码登录、登录态查看、退出。
-- **设置**页：保存位置、画质/编码偏好、并发数、文件命名模板、附加内容开关、ffmpeg 路径；
+- **账号**页：B 站扫码登录、Cookie 粘贴登录（备用）、登录态查看、退出。
+- **设置**页：保存位置、画质/编码偏好、单任务分片并发数、全局同时任务数与全局限速（「网络与并发」组：
+  `queue_concurrency` 1–8、`speed_limit_kib` KiB/s 0=不限、`proxy` 代理地址）、文件命名模板、附加内容开关、ffmpeg 路径；
   支持按项保存与「保存全部修改」；底部「日志」卡片显示日志目录（默认 `配置目录/logs`，
   2MiB 轮转），可一键打开，排障时附上 `bilidown-gui.log` 即可；「更新检查」卡片显示当前版本，
   可手动检查 GitHub Releases 是否有新版本并在发现新版本时打开 Release 下载页（启动时也会静默

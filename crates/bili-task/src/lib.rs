@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 /// 任务 id。
 pub type TaskId = u64;
@@ -269,7 +269,8 @@ pub struct TaskQueue {
 }
 
 struct QueueInner {
-    sem: Arc<Semaphore>,
+    /// 并发闸门：同时运行的任务数上限与当前运行数（可由设置页动态调整）。
+    gate: Mutex<GateState>,
     tasks: Mutex<Vec<Arc<TaskHandle>>>,
     next_id: AtomicU64,
     notify: Arc<Notify>,
@@ -277,6 +278,12 @@ struct QueueInner {
     /// 失败自动重试策略（None = 关闭）。借鉴 Bili23：网络类失败自动重新排队，
     /// 退避间隔逐次延长。默认 Some(AutoRetry::default())。
     auto_retry: Mutex<Option<AutoRetry>>,
+}
+
+/// 并发闸门状态。
+struct GateState {
+    max: usize,
+    running: usize,
 }
 
 /// 自动重试配置。
@@ -304,7 +311,7 @@ impl TaskQueue {
     pub fn with_callback(concurrency: usize, on_change: Option<Callback>) -> Self {
         Self {
             inner: Arc::new(QueueInner {
-                sem: Arc::new(Semaphore::new(concurrency.max(1))),
+                gate: Mutex::new(GateState { max: concurrency.max(1), running: 0 }),
                 tasks: Mutex::new(Vec::new()),
                 next_id: AtomicU64::new(1),
                 notify: Arc::new(Notify::new()),
@@ -319,6 +326,26 @@ impl TaskQueue {
         if let Ok(mut p) = self.inner.auto_retry.lock() {
             *p = policy;
         }
+    }
+
+    /// 动态调整同时运行的任务数上限（至少 1），设置页修改后即时生效。
+    ///
+    /// - 上调：立即唤醒排队任务，马上可以开始；
+    /// - 下调：正在运行的任务不被打断，但直到运行数降到新上限以下，
+    ///   排队任务才能继续启动。
+    pub fn set_concurrency(&self, n: usize) {
+        let n = n.max(1);
+        {
+            let mut g = match self.inner.gate.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if g.max == n {
+                return;
+            }
+            g.max = n;
+        }
+        self.inner.notify.notify_waiters();
     }
 
     /// 提交任务并立即尝试启动（受并发限制）。
@@ -411,18 +438,36 @@ impl TaskQueue {
     fn spawn_run(&self, handle: Arc<TaskHandle>) {
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            // 排队等待并发许可。
-            let permit = match inner.sem.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
-            };
+            // 排队等待并发许可（自定义闸门 + Notify，支持运行时动态调整上限）。
+            loop {
+                let notified = inner.notify.notified();
+                tokio::pin!(notified);
+                // 先注册再检查，避免「检查完到 await 之间」错过一次唤醒而永久挂起。
+                notified.as_mut().enable();
+                {
+                    let mut gate = match inner.gate.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    if gate.running < gate.max {
+                        gate.running += 1;
+                        break;
+                    }
+                }
+                notified.await;
+            }
             // 等待期间可能被暂停/取消：只有仍处于 Queued 才启动。
             {
                 let mut st = match handle.state.lock() {
                     Ok(s) => s,
-                    Err(_) => return,
+                    Err(_) => {
+                        inner.release_slot();
+                        return;
+                    }
                 };
                 if !matches!(*st, TaskState::Queued) {
+                    drop(st);
+                    inner.release_slot();
                     return;
                 }
                 *st = TaskState::Running;
@@ -472,7 +517,7 @@ impl TaskQueue {
                     p.speed_bps = 0.0;
                 }
             }
-            drop(permit);
+            inner.release_slot();
             emit(&inner);
 
             if respawn {
@@ -725,6 +770,16 @@ impl TaskQueue {
     }
 }
 
+impl QueueInner {
+    /// 归还一个并发名额并唤醒排队任务。
+    fn release_slot(&self) {
+        if let Ok(mut g) = self.gate.lock() {
+            g.running = g.running.saturating_sub(1);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 fn emit(inner: &QueueInner) {
     inner.notify.notify_waiters();
     if let Some(cb) = &inner.on_change {
@@ -767,6 +822,78 @@ mod tests {
         assert!(q.wait_idle(Duration::from_secs(5)).await);
         assert_eq!(peak.load(Ordering::SeqCst), 2, "峰值并发应恰好为 2");
         assert!(q.snapshot().iter().all(|s| s.state == TaskState::Done));
+    }
+
+    /// 运行时调整并发上限：上调立即放行排队任务；下调不打断运行中的任务，
+    /// 但它们结束后新任务不再超过新上限。
+    #[tokio::test]
+    async fn set_concurrency_applies_at_runtime() {
+        let q = TaskQueue::new(1);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let running = Arc::new(AtomicU64::new(0));
+        for i in 0..2 {
+            let gate = gate.clone();
+            let running = running.clone();
+            q.submit(spec(&format!("up{i}")), move |_r, _c| {
+                let gate = gate.clone();
+                let running = running.clone();
+                async move {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    gate.notified().await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(running.load(Ordering::SeqCst), 1, "上限 1 时只运行 1 个");
+        q.set_concurrency(2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(running.load(Ordering::SeqCst), 2, "上调后排队任务应立即开始");
+        gate.notify_waiters();
+        assert!(q.wait_idle(Duration::from_secs(2)).await);
+
+        // 下调：2 → 1
+        let q2 = TaskQueue::new(2);
+        let gate2 = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(AtomicU64::new(0));
+        for i in 0..2 {
+            let gate2 = gate2.clone();
+            let started = started.clone();
+            q2.submit(spec(&format!("down{i}")), move |_r, _c| {
+                let gate2 = gate2.clone();
+                let started = started.clone();
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    gate2.notified().await;
+                    Ok(())
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        q2.set_concurrency(1);
+        gate2.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let peak = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        for i in 0..3 {
+            let peak = peak.clone();
+            let live = live.clone();
+            q2.submit(spec(&format!("after{i}")), move |_r, _c| {
+                let peak = peak.clone();
+                let live = live.clone();
+                async move {
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+        assert!(q2.wait_idle(Duration::from_secs(2)).await);
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "下调后新任务不应超过上限 1");
     }
 
     /// 暂停后状态为 Paused，恢复后完成；作业被调用了两次（复用同一工厂）。

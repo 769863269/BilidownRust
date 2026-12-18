@@ -32,9 +32,18 @@ pub struct Config {
     /// 偏好编码（`avc1` / `hev1` / `av01`），空串表示自动。
     #[serde(default)]
     pub prefer_codec: String,
-    /// 每个任务的下载分片/连接并发上限（1–16）；任务队列并发固定为 2。
+    /// 每个任务的下载分片/连接并发上限（1–16）；同时下载的任务数见 `queue_concurrency`。
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
+    /// 同时下载的任务数上限（1–8），默认 2（太高会触发 B 站风控）。
+    #[serde(default = "default_queue_concurrency")]
+    pub queue_concurrency: usize,
+    /// 全局下载限速（KiB/s），0 表示不限速。
+    #[serde(default = "default_speed_limit_kib")]
+    pub speed_limit_kib: u64,
+    /// HTTP 代理地址（如 `http://127.0.0.1:7890`），空串表示不使用。
+    #[serde(default)]
+    pub proxy: String,
     /// 默认输出目录，空串表示当前目录。
     #[serde(default)]
     pub output_dir: String,
@@ -87,6 +96,14 @@ fn default_concurrency() -> usize {
     4
 }
 
+fn default_queue_concurrency() -> usize {
+    2
+}
+
+fn default_speed_limit_kib() -> u64 {
+    0
+}
+
 fn default_engine() -> String {
     "native".to_string()
 }
@@ -104,6 +121,9 @@ impl Default for Config {
             prefer_qn: 0,
             prefer_codec: String::new(),
             concurrency: default_concurrency(),
+            queue_concurrency: default_queue_concurrency(),
+            speed_limit_kib: default_speed_limit_kib(),
+            proxy: String::new(),
             output_dir: String::new(),
             engine: default_engine(),
             ffmpeg_path: String::new(),
@@ -279,6 +299,28 @@ impl Config {
                 }
                 _ => false,
             },
+            "queue_concurrency" => match v.parse::<usize>() {
+                Ok(n) if (1..=8).contains(&n) => {
+                    self.queue_concurrency = n;
+                    true
+                }
+                _ => false,
+            },
+            "speed_limit_kib" => match v.parse::<u64>() {
+                // 上限 1 GiB/s：超过这个数没有实际意义，也避免乘法溢出
+                Ok(n) if n <= 1_048_576 => {
+                    self.speed_limit_kib = n;
+                    true
+                }
+                _ => false,
+            },
+            "proxy" => match crate::net::validate_proxy(v) {
+                Ok(()) => {
+                    self.proxy = v.to_string();
+                    true
+                }
+                Err(_) => false,
+            },
             "prefer_qn" => match v.parse::<i64>() {
                 Ok(n) if n >= 0 => {
                     self.prefer_qn = n;
@@ -361,6 +403,9 @@ impl Config {
     pub fn list_settings(&self) -> Vec<(&'static str, String)> {
         vec![
             ("concurrency", self.concurrency.to_string()),
+            ("queue_concurrency", self.queue_concurrency.to_string()),
+            ("speed_limit_kib", self.speed_limit_kib.to_string()),
+            ("proxy", self.proxy.clone()),
             ("prefer_qn", self.prefer_qn.to_string()),
             ("prefer_codec", self.prefer_codec.clone()),
             ("output_dir", self.output_dir.clone()),
@@ -449,6 +494,13 @@ mod tests {
         assert!(c.set_setting("on_conflict", "overwrite"));
         assert!(c.set_setting("save_cover", "yes"));
         assert!(c.save_cover);
+        // P1-6：队列并发 / 限速 / 代理
+        assert!(c.set_setting("queue_concurrency", "4"));
+        assert_eq!(c.queue_concurrency, 4);
+        assert!(c.set_setting("speed_limit_kib", "512"));
+        assert_eq!(c.speed_limit_kib, 512);
+        assert!(c.set_setting("proxy", "http://127.0.0.1:7890"));
+        assert_eq!(c.proxy, "http://127.0.0.1:7890");
     }
 
     #[test]
@@ -457,6 +509,11 @@ mod tests {
         // 并发 0 会让队列卡死不启动
         assert!(!c.set_setting("concurrency", "0"));
         assert!(!c.set_setting("concurrency", "abc"));
+        assert!(!c.set_setting("queue_concurrency", "0"));
+        assert!(!c.set_setting("queue_concurrency", "9"));
+        assert!(!c.set_setting("speed_limit_kib", "-1"));
+        assert!(!c.set_setting("speed_limit_kib", "abc"));
+        assert!(!c.set_setting("proxy", "127.0.0.1:7890"));
         assert!(!c.set_setting("concurrency", "99"));
         assert!(!c.set_setting("engine", "wget"));
         assert!(!c.set_setting("engine", "aria2c"));

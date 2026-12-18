@@ -25,10 +25,14 @@ const CONFIG_KEYS_HINT: Record<string, string> = {
   save_subtitle: "是否保存 CC 字幕为 SRT（需要登录；每个语种各存一份）",
   engine: "当前仅内置 Rust 引擎（native），支持分片多线程与断点续传",
   ffmpeg_path: "ffmpeg 可执行文件路径；留空 = 自动探测 PATH 与常见位置",
+  queue_concurrency: "同时运行的任务数上限（1–8），修改后立即生效",
+  speed_limit_kib: "全局下载总限速（KiB/s，所有任务与分片共用），0 = 不限速",
+  proxy: "代理地址（HTTP/SOCKS），如 http://127.0.0.1:7890；留空 = 直连",
 };
 
 const GROUPS: { title: string; hint?: string; keys: string[] }[] = [
   { title: "保存位置与画质", keys: ["output_dir", "prefer_qn", "prefer_codec", "concurrency"] },
+  { title: "网络与并发", keys: ["queue_concurrency", "speed_limit_kib", "proxy"] },
   { title: "命名与附加文件", keys: ["file_template", "folder_template", "on_conflict", "write_nfo", "save_cover", "save_audio", "save_video_only", "save_danmaku", "save_danmaku_xml", "save_subtitle"] },
   { title: "下载引擎", keys: ["engine", "ffmpeg_path"] },
 ];
@@ -51,6 +55,11 @@ const ENGINE_OPTIONS: { value: string; label: string }[] = [
   { value: "native", label: "内置引擎（native）" },
 ];
 const BOOL_KEYS = new Set(["write_nfo", "save_cover", "save_danmaku", "save_danmaku_xml", "save_audio", "save_video_only", "save_subtitle"]);
+const NUMBER_KEYS: Record<string, { min: number; max: number }> = {
+  concurrency: { min: 1, max: 16 },
+  queue_concurrency: { min: 1, max: 8 },
+  speed_limit_kib: { min: 0, max: 10000000 },
+};
 
 const SELECT_OPTIONS: Record<string, { value: string; label: string }[]> = {
   prefer_qn: QN_OPTIONS,
@@ -245,13 +254,13 @@ defineExpose({ loadSettings });
                 >当前值：{{ drafts[key] }}</option>
               </select>
 
-              <!-- 并发数 -->
+              <!-- 数值项：分片并发 / 队列并发 / 限速 -->
               <input
-                v-else-if="key === 'concurrency'"
+                v-else-if="NUMBER_KEYS[key]"
                 :id="'set-' + key"
                 type="number"
-                min="1"
-                max="16"
+                :min="NUMBER_KEYS[key].min"
+                :max="NUMBER_KEYS[key].max"
                 :value="drafts[key]"
                 @input="onInput(key, $event)"
               />
