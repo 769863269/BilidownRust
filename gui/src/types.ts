@@ -53,6 +53,8 @@ export interface SettingsDto { config_path: string; logged_in: boolean; uid: num
 export interface RecordDto {
   uid: string; upname: string; title: string; pic: string;
   bv: string; path: string; down_date: string; vid: string;
+  /** 下载产物的完整路径；旧记录为空时回退为打开目录。 */
+  file: string;
 }
 export interface HistoryListDto { total: number; path: string; records: RecordDto[] }
 

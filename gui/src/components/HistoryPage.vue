@@ -1,7 +1,7 @@
 <script setup lang="ts">
-// 已下载页：历史记录列表 + 导出/导入（系统文件对话框）+ 打开目录
+// 已下载页：历史记录列表 + 搜索 + 定位文件/打开目录 + 移除记录 + 导出/导入（系统文件对话框）
 
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { HistoryListDto, RecordDto } from "../types";
@@ -11,6 +11,8 @@ const history = ref<HistoryListDto | null>(null);
 const historyLoading = ref(false);
 const historyError = ref("");
 const busy = ref<"" | "export" | "import">("");
+const keyword = ref("");
+const removing = ref<Set<string>>(new Set());
 
 async function loadHistory() {
   historyLoading.value = true;
@@ -22,6 +24,16 @@ async function loadHistory() {
     notify(`读取历史失败：${String(e)}`);
   } finally { historyLoading.value = false; }
 }
+
+/** 按标题 / UP 主 / BV 号 / 下载日期过滤（不区分大小写）。 */
+const filtered = computed<RecordDto[]>(() => {
+  const rows = history.value?.records ?? [];
+  const kw = keyword.value.trim().toLowerCase();
+  if (!kw) return rows;
+  return rows.filter((r) =>
+    [r.title, r.upname, r.bv, r.down_date, r.vid].some((f) => f.toLowerCase().includes(kw))
+  );
+});
 
 function todayStamp() {
   const d = new Date();
@@ -66,30 +78,48 @@ async function importHistory() {
   finally { busy.value = ""; }
 }
 
-// ---------- 打开目录（幂等：同一路径连点只打开一次） ----------
+// ---------- 定位文件 / 打开目录（幂等：同一记录连点只打开一次） ----------
 
 const OPEN_COOLDOWN_MS = 1500; // 与后端 open_path 的防抖窗口一致
 const opening = ref<Set<string>>(new Set());
 
-function openingKey(r: RecordDto) {
-  return r.path;
-}
 function markOpening(key: string, on: boolean) {
   const next = new Set(opening.value);
   if (on) next.add(key); else next.delete(key);
   opening.value = next;
 }
+/// 优先「定位文件」（在资源管理器中选中媒体文件）；旧记录无 file 时退回打开目录。
 async function openRecord(r: RecordDto) {
-  const key = openingKey(r);
+  const key = r.vid || r.path;
   if (opening.value.has(key)) return;
+  const target = r.file && r.file.trim() ? r.file : r.path;
   markOpening(key, true);
   try {
-    await invoke("open_path", { path: r.path });
+    await invoke("open_path", { path: target });
   } catch (e) {
     notify(String(e));
   } finally {
     // 冷却期结束后才允许再次点击；期间后端也会吞掉重复请求
     setTimeout(() => markOpening(key, false), OPEN_COOLDOWN_MS);
+  }
+}
+
+// ---------- 移除记录（不删文件，不弹确认框） ----------
+
+async function removeRecord(r: RecordDto) {
+  const key = r.vid;
+  if (removing.value.has(key)) return;
+  removing.value = new Set(removing.value).add(key);
+  try {
+    const removed = await invoke<boolean>("history_remove", { vid: r.vid });
+    notify(removed ? "已移除历史记录（不会删除已下载的文件）" : "记录不存在（可能已被移除）", true);
+    await loadHistory();
+  } catch (e) {
+    notify(`移除失败：${String(e)}`);
+  } finally {
+    const next = new Set(removing.value);
+    next.delete(key);
+    removing.value = next;
   }
 }
 
@@ -99,9 +129,17 @@ defineExpose({ loadHistory });
 <template>
   <section>
     <div class="row history-toolbar">
+      <input
+        v-model="keyword"
+        class="history-search"
+        type="search"
+        placeholder="搜索标题 / UP 主 / BV 号 / 下载日期…"
+      />
+      <span v-if="keyword.trim()" class="count">筛选出 {{ filtered.length }} / {{ history?.total ?? 0 }} 条</span>
+      <span class="spacer"></span>
       <span class="sub">
         共 {{ history?.total ?? 0 }} 条记录
-        <span v-if="history?.path" class="dim">（{{ history.path }}）</span>
+        <span v-if="history?.path" class="dim" :title="history.path">（{{ history.path }}）</span>
       </span>
       <span class="row">
         <button :disabled="historyLoading" @click="loadHistory">刷新</button>
@@ -116,15 +154,19 @@ defineExpose({ loadHistory });
     </div>
     <p v-else-if="historyLoading && !history" class="sub">加载中…</p>
     <p v-else-if="!history?.records.length" class="empty">暂无下载记录</p>
+    <p v-else-if="!filtered.length" class="empty">没有匹配「{{ keyword.trim() }}」的记录</p>
     <ul v-else class="records">
-      <li v-for="r in history!.records" :key="r.vid + r.down_date">
+      <li v-for="r in filtered" :key="r.vid + r.down_date">
         <img v-if="r.pic" class="r-cover" :src="r.pic" referrerpolicy="no-referrer" />
         <div class="r-meta">
           <p class="r-title" :title="r.title">{{ r.title }}</p>
           <p class="sub dim">{{ r.upname }} · {{ r.down_date }} · {{ r.bv }}</p>
-          <p class="sub dim path" :title="r.path">{{ r.path }}</p>
+          <p class="sub dim path" :title="r.file || r.path">{{ r.file || r.path }}</p>
         </div>
-        <button :disabled="opening.has(openingKey(r))" @click="openRecord(r)">打开目录</button>
+        <div class="r-actions">
+          <button :disabled="opening.has(r.vid || r.path)" @click="openRecord(r)">{{ r.file ? '定位文件' : '打开目录' }}</button>
+          <button :disabled="removing.has(r.vid)" @click="removeRecord(r)">移除记录</button>
+        </div>
       </li>
     </ul>
   </section>

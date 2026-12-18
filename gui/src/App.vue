@@ -243,6 +243,9 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 }
 .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-toolbar { justify-content: space-between; flex-wrap: wrap; }
+.history-search { flex: 1; min-width: 220px; max-width: 420px; }
+.r-actions { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+.r-actions button { padding: 5px 12px; font-size: 0.82rem; }
 .save-location-row { margin-bottom: 12px; gap: 10px; }
 .save-location-row .sub { margin: 0; }
 

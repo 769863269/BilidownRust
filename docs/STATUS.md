@@ -5,16 +5,17 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ## ✅ 已完成
 
-### 后端（8 crates，163 单元测试全过，`cargo test --workspace`）
+### 后端（8 crates，166 单元测试全过，`cargo test --workspace`）
 - `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）、
   错误分类 `user_error`（网络/风控/权限/磁盘满/ffmpeg 缺失/视频不存在等 → 面向用户的文案）
 - `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）
 - `bili-content`：弹幕(xml/ass)、CC 字幕转 SRT、封面、NFO、HTTP 流下载
-- `bili-store`：下载历史 jsonl（默认配置目录，回退 exe 同目录；按 vid 去重）
+- `bili-store`：下载历史 jsonl（默认配置目录，回退 exe 同目录；按 vid 去重；同一集重新下载
+  更新为最新记录；支持按 vid 移除记录；本地扩展 `file` 字段记录产物路径，导出文件不含该字段）
 - `bili-task`：任务队列与并发、暂停/恢复/取消/重试、状态快照含混流进度
 - `downloader`：DASH 分片并发下载 + 断点续传 + ffmpeg 混流/提取音轨
 - `bili-cli`：命令行全功能（parse/download/login/audio/danmaku/subtitle/nfo/batch/mix/setting/history/export/import/srt2txt 等）
-- `src-tauri` GUI 后端：23 个 Tauri 命令（parse_video / download_start / dl_* / login_* / get_settings / set_setting / history_* / open_path / mix_files / extract_audio_file / log_dir_path / open_log_dir / ui_ready）
+- `src-tauri` GUI 后端：24 个 Tauri 命令（parse_video / download_start / dl_* / login_* / get_settings / set_setting / history_*（list / export / import / remove）/ open_path / mix_files / extract_audio_file / log_dir_path / open_log_dir / ui_ready）
 - 持久化运行日志 `logging.rs`：配置目录 `logs/bilidown-gui.log`，2MiB 轮转；启动/解析/提交/完成/失败
   关键事件均落盘；失败任务保留原始错误链，界面展示分类后的文案
 
@@ -23,7 +24,8 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 - 任务页：实时进度、分片/混流阶段进度、暂停/继续/取消/重试/移除记录/打开目录、批量操作、详情展开
 - 账号页：扫码登录 / 登录态显示 / 退出
 - 设置页：配置项分组查看与修改、选择目录/文件
-- 已下载页：历史列表 + 导出/导入 + 打开目录
+- 已下载页：历史列表、关键词搜索（标题/UP/BV/日期）、定位文件（旧记录无文件路径时回退打开目录，
+  幂等防连点）、移除记录（不删文件、无确认框）、导出/导入
 - 工具页：手动混流（视频 + 音频 → mp4）、音视频转 MP3（ffmpeg 缺失/补处理的兜底）
 - 组件化：App.vue 只留外壳（顶栏 tab + 全局样式 + 通知条）；页面在 `gui/src/components/`
   （DownloadPage / TasksPage / LoginPage / SettingsPage / HistoryPage / ToolsPage），
@@ -43,6 +45,10 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 - 新增附加文件真机验证：MP3（82.7MB，44.1kHz stereo）、无声 `.video.m4s`、
   `.ass`（970KB，[Script Info]）、`.xml`（883KB，`<?xml ... chatid>`)；历史按 vid 去重
 - UI 工具页真机验证：混流与转 MP3 经 ffprobe 断言流正确
+- 历史页真机验证（2026-12-18）：搜索「肖四」筛选出 1/4 条；注入带 `file` 字段的测试记录后
+  「定位文件」打开资源管理器窗口并定位到目标文件，「移除记录」后记录从列表与 history.jsonl 消失
+  且提示不删文件、磁盘文件保留；CLI 真实下载后 history.jsonl 新记录含 `file` 字段
+  （同一 vid 重下会更新为最新记录）；导出格式仍保持原版 9 字段
 
 ## ⚠️ 已知问题 / 待办
 

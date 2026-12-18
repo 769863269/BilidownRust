@@ -1735,11 +1735,12 @@ fn record_download(
         bvid,
         dest.parent().unwrap_or(dest),
         &vid,
-    );
-    // 每次成功都重新 load + append：批量并发下不能共享同一个 History 实例
+    )
+    .with_file(dest);
+    // 每次成功都重新 load + upsert：批量并发下不能共享同一个 History 实例
     match bili_store::History::load() {
         Ok(mut h) => {
-            if let Err(e) = h.append(rec) {
+            if let Err(e) = h.upsert(rec) {
                 eprintln!("  ⚠️ 下载记录写入失败（不影响文件）: {e:#}");
             }
         }

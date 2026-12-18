@@ -62,6 +62,12 @@ pub struct DownloadedRecord {
     /// 唯一键：`<bvid>-<cid>`。
     #[serde(default)]
     pub vid: String,
+    /// 本地历史扩展字段：下载产物（媒体文件）的完整路径，用于「定位文件」。
+    ///
+    /// 只写入本地 `history.jsonl`，**不进入** `.bilidownexport` 导出文件，
+    /// 以保持与原版的 9 字段格式完全兼容（见 [`export_bilidown`]）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
 }
 
 impl DownloadedRecord {
@@ -85,7 +91,14 @@ impl DownloadedRecord {
             down_date: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: String::new(),
             vid: vid.to_string(),
+            file: String::new(),
         }
+    }
+
+    /// 记录下载产物文件路径（用于「定位文件」）。
+    pub fn with_file(mut self, file: &Path) -> Self {
+        self.file = file.display().to_string();
+        self
     }
 }
 
@@ -227,17 +240,95 @@ impl History {
         }
         Ok(added)
     }
+
+    /// 新增或更新（按 `vid`）：同一集重新下载（不同画质/位置）时更新为最新记录，
+    /// 原记录的位置被替换而不是丢弃。返回 `true` 表示是新增记录。
+    pub fn upsert(&mut self, record: DownloadedRecord) -> Result<bool> {
+        if !record.vid.is_empty() {
+            if let Some(pos) = self.records.iter().position(|r| r.vid == record.vid) {
+                let mut updated = record;
+                // 旧记录没有 file（旧版本写入）而本次没有产物路径时，保留旧值。
+                if updated.file.is_empty() {
+                    updated.file = self.records[pos].file.clone();
+                }
+                self.records[pos] = updated;
+                self.save_all()?;
+                return Ok(false);
+            }
+        }
+        self.append(record)?;
+        Ok(true)
+    }
+
+    /// 删除一条记录（按 `vid`），**不删除磁盘上的下载文件**。
+    /// 返回是否确有记录被删除。
+    pub fn remove_by_vid(&mut self, vid: &str) -> Result<bool> {
+        let before = self.records.len();
+        self.records.retain(|r| r.vid != vid);
+        if self.records.len() == before {
+            return Ok(false);
+        }
+        self.save_all()?;
+        Ok(true)
+    }
+
+    /// 把当前记录整体重写为 JSONL（临时文件 + rename，避免半截文件）。
+    fn save_all(&mut self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let mut text = String::new();
+        for r in &self.records {
+            text.push_str(&serde_json::to_string(r)?);
+            text.push('\n');
+        }
+        let tmp = self.path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, text.as_bytes())
+            .with_context(|| format!("写入历史失败: {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("替换历史文件失败: {}", self.path.display()))?;
+        Ok(())
+    }
 }
 
 /// 把记录列表编码成原版兼容的 `.bilidownexport` 文本。
 ///
 /// 输出 = `{"downloaded":[...]}`（2 空格缩进）+ 逐 UTF-16 码元 XOR(54)。
 pub fn export_bilidown(records: &[DownloadedRecord]) -> Result<String> {
+    // 原版只认识 9 个字段；本地扩展字段 file 不进导出文件。
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExportRecord<'a> {
+        uid: &'a str,
+        upname: &'a str,
+        title: &'a str,
+        pic: &'a str,
+        bv: &'a str,
+        path: &'a str,
+        down_date: &'a str,
+        #[serde(rename = "type")]
+        kind: &'a str,
+        vid: &'a str,
+    }
+    let exported: Vec<ExportRecord> = records
+        .iter()
+        .map(|r| ExportRecord {
+            uid: &r.uid,
+            upname: &r.upname,
+            title: &r.title,
+            pic: &r.pic,
+            bv: &r.bv,
+            path: &r.path,
+            down_date: &r.down_date,
+            kind: &r.kind,
+            vid: &r.vid,
+        })
+        .collect();
     #[derive(Serialize)]
     struct Payload<'a> {
-        downloaded: &'a [DownloadedRecord],
+        downloaded: &'a [ExportRecord<'a>],
     }
-    let json = serde_json::to_string_pretty(&Payload { downloaded: records })?;
+    let json = serde_json::to_string_pretty(&Payload { downloaded: &exported })?;
     Ok(xor_utf16(&json, XOR_KEY))
 }
 
@@ -296,6 +387,7 @@ mod tests {
             down_date: "2024-01-02 03:04:05".into(),
             kind: String::new(),
             vid: vid.into(),
+            file: String::new(),
         }
     }
 
@@ -407,5 +499,69 @@ mod tests {
         assert_eq!(h.records.len(), 1, "BOM 不该导致首行丢失");
         assert_eq!(h.records[0].title, "带BOM");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn history_upsert_replaces_same_vid_and_keeps_order() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join("history-upsert");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        let mut h = History::load_from(&path).unwrap();
+        assert!(h.upsert(rec("A-1", "旧标题")).unwrap(), "首次应新增");
+        assert!(h.upsert(rec("B-2", "另一集")).unwrap());
+        let mut newer = rec("A-1", "新标题");
+        newer.path = r"D:\下载\新位置".into();
+        newer.file = r"D:\下载\新位置\A.mp4".into();
+        assert!(!h.upsert(newer).unwrap(), "同 vid 应更新而不是新增");
+        assert_eq!(h.records.len(), 2);
+        assert_eq!(h.records[0].title, "新标题", "顺序保持且内容更新");
+        assert_eq!(h.records[0].file, r"D:\下载\新位置\A.mp4");
+
+        let h2 = History::load_from(&path).unwrap();
+        assert_eq!(h2.records.len(), 2);
+        assert_eq!(h2.records[0].title, "新标题", "更新已落盘");
+        assert_eq!(h2.records[0].path, r"D:\下载\新位置");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn history_remove_by_vid_rewrites_file() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join("history-remove");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        let mut h = History::load_from(&path).unwrap();
+        h.append(rec("A-1", "一")).unwrap();
+        h.append(rec("B-2", "二")).unwrap();
+        assert!(h.remove_by_vid("A-1").unwrap());
+        assert!(!h.remove_by_vid("A-1").unwrap(), "重复删除返回 false");
+        assert_eq!(h.records.len(), 1);
+
+        let h2 = History::load_from(&path).unwrap();
+        assert_eq!(h2.records.len(), 1);
+        assert_eq!(h2.records[0].vid, "B-2", "删除结果应持久化");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_omits_local_file_field() {
+        // 原版导出文件只能有 9 个字段；本地扩展的 file 路径绝不能泄漏进去。
+        let mut r = rec("A-1", "标题");
+        r.file = r"D:\下载\A.mp4".into();
+        let text = export_bilidown(&[r]).unwrap();
+        let json = xor_utf16(&text, XOR_KEY);
+        assert!(!json.contains("\"file\""), "导出文件不应包含 file 字段: {json}");
+        assert!(json.contains("\"downDate\""));
+        let back = import_bilidown(&text).unwrap();
+        assert_eq!(back.len(), 1);
+        assert!(back[0].file.is_empty());
     }
 }

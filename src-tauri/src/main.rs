@@ -497,6 +497,8 @@ pub struct RecordDto {
     pub path: String,
     pub down_date: String,
     pub vid: String,
+    /// 下载产物完整路径（旧记录可能为空：回退为打开目录）。
+    pub file: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -525,6 +527,7 @@ fn history_list(limit: Option<usize>) -> Result<HistoryListDto, String> {
             path: r.path.clone(),
             down_date: r.down_date.clone(),
             vid: r.vid.clone(),
+            file: r.file.clone(),
         })
         .collect();
     Ok(HistoryListDto {
@@ -580,6 +583,13 @@ fn history_import(path: String) -> Result<usize, String> {
     let incoming = bili_store::import_bilidown(&text).map_err(|e| fail("导入历史", e))?;
     let mut h = History::load().map_err(|e| fail("导入历史", e))?;
     h.merge(incoming).map_err(|e| fail("导入历史", e))
+}
+
+/// 从本地历史移除一条记录（按 vid），**不删除已下载的文件**。
+#[tauri::command]
+fn history_remove(vid: String) -> Result<bool, String> {
+    let mut h = History::load().map_err(|e| fail("读取历史", e))?;
+    h.remove_by_vid(&vid).map_err(|e| fail("移除历史记录", e))
 }
 
 /// 用资源管理器打开路径（文件则在所在目录选中该文件）。
@@ -809,6 +819,7 @@ fn main() {
             history_list,
             history_export,
             history_import,
+            history_remove,
             open_path,
             mix_files,
             extract_audio_file,

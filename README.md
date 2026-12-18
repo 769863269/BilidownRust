@@ -87,7 +87,7 @@ B 站视频下载工具的**全新 Rust 重制版**（非原 Electron 项目修�
 | 项目 | 选择 |
 | --- | --- |
 | GUI | Tauri 2 + Vue 3 + TypeScript（已完成：下载 / 任务 / 账号 / 设置 / 已下载 / 工具 六个页面） |
-| 下载引擎 | 两套都做：**默认纯 Rust 自研**，设置可切换 aria2c |
+| 下载引擎 | **纯 Rust 自研**（DASH 分片并发 + 断点续传），不依赖 aria2c（旧配置里的 `aria2c` 会回退为 `native`） |
 | 首个里程碑 | M0：工程骨架 + WBI 签名 + 链接解析 Demo |
 | 混流工具 | ffmpeg（`winget install Gyan.FFmpeg`，需加入 PATH） |
 
@@ -193,10 +193,12 @@ bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-
   打开输出目录（幂等，连点只开一个窗口）。失败信息经分类后显示在任务卡片上（附原始详情），
   完整错误链写入运行日志。布局设计说明见 [docs/tasks-list-design.md](docs/tasks-list-design.md)。
 - **账号**页：B 站扫码登录、登录态查看、退出。
-- **设置**页：保存位置、画质/编码偏好、并发数、文件命名模板、附加内容开关、下载引擎、ffmpeg 路径；
+- **设置**页：保存位置、画质/编码偏好、并发数、文件命名模板、附加内容开关、ffmpeg 路径；
   支持按项保存与「保存全部修改」；底部「日志」卡片显示日志目录（默认 `配置目录/logs`，
   2MiB 轮转），可一键打开，排障时附上 `bilidown-gui.log` 即可。
-- **已下载**页：历史记录列表（含输出路径与打开目录）、导出/导入 `.bilidownexport`。
+- **已下载**页：历史记录列表、关键词搜索（标题 / UP 主 / BV 号 / 下载日期）、
+  「定位文件」（在资源管理器中选中下载产物；旧记录无文件路径时显示「打开目录」）、
+  移除记录（只删记录，不删已下载的文件）、导出/导入 `.bilidownexport`。
 
 GUI 与 CLI 共用同一份 `config.json` / `history.jsonl`，位置规则与下文一致。
 前端源码在 `gui/`，Tauri 后端（Rust 命令）在 `src-tauri/`。
@@ -205,7 +207,10 @@ GUI 与 CLI 共用同一份 `config.json` / `history.jsonl`，位置规则与下
 
 ### 下载记录与数据兼容（M6）
 
-记录存为 `history.jsonl`（与 `config.json` 同目录），一行一条，按 `vid`（`{bvid}-{cid}`）去重。
+记录存为 `history.jsonl`（与 `config.json` 同目录），一行一条，以 `vid`（`{bvid}-{cid}`）唯一：
+同一集重新下载（例如换画质/换目录）会把该条记录更新为最新一次下载的结果；本地记录额外带一个
+`file` 字段保存下载产物的完整路径（用于「定位文件」），该字段不会写进导出的 `.bilidownexport`，
+导出文件仍是与原版互通的 9 字段格式。
 选择 JSONL 而非 SQLite 的理由：记录量级万条、顺序扫描够用，JSONL 是纯文本，用户能看能改，排障成本低。
 
 `export` 产出的文件**与原版 Bilidown 完全互通**：格式为 JSON 逐字符 XOR 54，
