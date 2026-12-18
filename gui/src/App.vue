@@ -11,7 +11,7 @@ import SettingsPage from "./components/SettingsPage.vue";
 import HistoryPage from "./components/HistoryPage.vue";
 import ToolsPage from "./components/ToolsPage.vue";
 import { notify, notice, noticeOk, setupTasks, tasks } from "./shared";
-import type { TaskDto } from "./types";
+import type { TaskDto, UpdateInfo } from "./types";
 import type { TabKey } from "./types";
 
 const tab = ref<TabKey>("download");
@@ -33,6 +33,14 @@ onMounted(async () => {
   try { await setupTasks(); } catch (e) { notify(String(e)); }
   // 初始化完成后再让后端显示窗口（后端创建窗口时是隐藏的，避免 WebView2 加载期间的白屏）
   try { await invoke("ui_ready"); } catch { /* 忽略 */ }
+  // 启动时静默检查更新：只有发现新版本才提示，同一版本只提示一次；失败不打扰
+  try {
+    const info = await invoke<UpdateInfo>("check_update");
+    if (info.has_update && localStorage.getItem("update-notified") !== info.latest) {
+      localStorage.setItem("update-notified", info.latest);
+      notify(`发现新版本 v${info.latest}（当前 v${info.current}），可在「设置 → 更新检查」查看`);
+    }
+  } catch { /* 静默降级 */ }
 });
 
 // 兜底：切到任务页时立即拉一次快照。
@@ -302,4 +310,11 @@ button.ghost.danger { color: #c0392b; border-color: #f5b7b1; }
 .setting-input input[type="number"] { max-width: 120px; }
 .state-card { text-align: center; padding: 36px 20px; }
 .state-card .primary { margin-top: 8px; }
+.update-card .update-line { margin: 6px 0 0; color: #2e7d32; font-size: 0.9rem; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.update-card .update-notes {
+  white-space: pre-wrap; word-break: break-word;
+  background: #f7f8fa; border: 1px solid #eceef3; border-radius: 8px;
+  padding: 8px 12px; margin: 8px 0 0; max-height: 160px; overflow-y: auto;
+  font-size: 0.82rem; color: #555; font-family: inherit;
+}
 </style>

@@ -3,8 +3,9 @@
 
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { SettingsDto } from "../types";
+import type { SettingsDto, UpdateInfo } from "../types";
 import { notify } from "../shared";
 
 const CONFIG_KEYS_HINT: Record<string, string> = {
@@ -64,6 +65,31 @@ const settings = ref<SettingsDto | null>(null);
 const drafts = ref<Record<string, string>>({});
 const saving = ref(false);
 const logDir = ref("");
+const appVersion = ref("");
+const checking = ref(false);
+const updateResult = ref<UpdateInfo | null>(null);
+const updateError = ref("");
+
+async function loadVersion() {
+  try { appVersion.value = await getVersion(); } catch { /* 忽略 */ }
+}
+async function checkUpdate() {
+  if (checking.value) return;
+  checking.value = true;
+  updateError.value = "";
+  try {
+    updateResult.value = await invoke<UpdateInfo>("check_update");
+  } catch (e) {
+    updateError.value = String(e);
+  } finally {
+    checking.value = false;
+  }
+}
+async function openReleaseUrl() {
+  const url = updateResult.value?.url ?? "";
+  if (!url) { notify("该 Release 没有提供下载页地址"); return; }
+  try { await invoke("open_url", { url }); } catch (e) { notify(String(e)); }
+}
 
 async function loadLogDir() {
   try { logDir.value = await invoke<string>("log_dir_path"); } catch (e) { notify(String(e)); }
@@ -147,7 +173,7 @@ async function pickFfmpeg(key: string) {
   } catch (e) { notify(`打开文件选择器失败：${String(e)}`); }
 }
 
-onMounted(() => { loadSettings(); loadLogDir(); });
+onMounted(() => { loadSettings(); loadLogDir(); loadVersion(); });
 defineExpose({ loadSettings });
 </script>
 
@@ -283,6 +309,29 @@ defineExpose({ loadSettings });
           </div>
           <button class="primary small" @click="openLogDir">打开日志目录</button>
         </div>
+      </div>
+
+      <div class="card setting-group update-card">
+        <h3>更新检查</h3>
+        <div class="setting-row">
+          <label>
+            <span class="setting-name">当前版本 v{{ appVersion || updateResult?.current || "?" }}</span>
+            <span class="hint">从 GitHub Releases 检查新版本（默认项目仓库，可用环境变量 BILIDOWN_UPDATE_URL 覆盖）；绿色版不自动替换程序文件</span>
+          </label>
+          <div class="setting-input">
+            <input :value="updateResult ? `最新版本 v${updateResult.latest}` : '尚未检查'" readonly />
+          </div>
+          <button class="primary small" :disabled="checking" @click="checkUpdate">
+            {{ checking ? "检查中…" : "检查更新" }}
+          </button>
+        </div>
+        <p v-if="updateResult && updateResult.has_update" class="update-line">
+          发现新版本 v{{ updateResult.latest }}（当前 v{{ updateResult.current }}）
+          <button v-if="updateResult.url" class="ghost small" @click="openReleaseUrl">打开下载页</button>
+        </p>
+        <p v-else-if="updateResult" class="dim sub">已是最新版本 v{{ updateResult.current }}</p>
+        <p v-else-if="updateError" class="dim sub">{{ updateError }}</p>
+        <pre v-if="updateResult && updateResult.has_update && updateResult.notes" class="update-notes">{{ updateResult.notes }}</pre>
       </div>
     </template>
     <div v-else class="card state-card">

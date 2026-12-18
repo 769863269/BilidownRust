@@ -5,6 +5,7 @@
 // - 账号：login_generate / login_poll / whoami / logout
 // - 设置：get_settings / set_setting
 // - 历史：history_list / history_export / history_import / open_path
+// - 更新：check_update / open_url
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod download;
@@ -658,6 +659,56 @@ fn open_path(path: String) -> Result<(), String> {
     }
 }
 
+// ---------- 更新检查（P1-7） ----------
+
+/// 检查 GitHub Releases 上是否有新版本。
+/// 失败（断网、暂无 Release、限流）返回面向用户的文案，由调用方决定是否提示；
+/// 不自动下载安装包：绿色版由用户手动下载解压覆盖。
+#[tauri::command]
+async fn check_update() -> Result<bili_api::update::UpdateInfo, String> {
+    bili_api::update::check().await.map_err(|e| {
+        let msg = format!("无法检查更新：{e:#}");
+        logging::info(&msg);
+        msg
+    })
+}
+
+/// 打开外部链接（仅 http/https，供「检查更新 → 打开下载页」等使用）。
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err("链接包含非法字符".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let target = trimmed.to_string();
+        let code = std::thread::spawn(move || -> isize {
+            let operation = HSTRING::from("open");
+            let file = HSTRING::from(target.as_str());
+            unsafe { ShellExecuteW(None, &operation, &file, PCWSTR::null(), None, SW_SHOWNORMAL) }
+                .0 as isize
+        })
+        .join()
+        .map_err(|_| "Shell 线程异常退出".to_string())?;
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!("打开链接失败（ShellExecute 返回值 {code}）"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台不支持".into())
+    }
+}
+
 /// 把用户/对话框来的路径规整为绝对路径并去掉首尾引号与空白。
 fn absolutize(raw: &str) -> Result<PathBuf, String> {
     let cleaned = raw.trim().trim_matches('"').trim();
@@ -825,6 +876,8 @@ fn main() {
             extract_audio_file,
             log_dir_path,
             open_log_dir,
+            check_update,
+            open_url,
             ui_ready
         ])
         .setup(move |app| {
