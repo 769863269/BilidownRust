@@ -32,13 +32,14 @@ pub struct Config {
     /// 偏好编码（`avc1` / `hev1` / `av01`），空串表示自动。
     #[serde(default)]
     pub prefer_codec: String,
-    /// 下载并发数（分片并发 + 任务并发共用此上限）。
+    /// 每个任务的下载分片/连接并发上限（1–16）；任务队列并发固定为 2。
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
     /// 默认输出目录，空串表示当前目录。
     #[serde(default)]
     pub output_dir: String,
-    /// 下载引擎：`native`（纯 Rust）或 `aria2c`。
+    /// 下载引擎：当前仅内置 `native`（纯 Rust）引擎。
+    /// 旧配置里的 `aria2c` 在加载时会被回退为 `native`。
     #[serde(default = "default_engine")]
     pub engine: String,
     /// ffmpeg 可执行文件路径，空串表示从 PATH 查找。
@@ -150,8 +151,12 @@ impl Config {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        let cfg = serde_json::from_str(text)
+        let mut cfg: Self = serde_json::from_str(text)
             .with_context(|| format!("解析配置失败（JSON 格式错误）: {}", path.display()))?;
+        // 早期版本暴露过并未真正实现的 aria2c 引擎选项，加载时统一回退。
+        if cfg.engine != "native" {
+            cfg.engine = default_engine();
+        }
         Ok(cfg)
     }
 
@@ -277,7 +282,7 @@ impl Config {
                 true
             }
             "engine" => match v {
-                "native" | "aria2c" => {
+                "native" => {
                     self.engine = v.to_string();
                     true
                 }
@@ -418,12 +423,24 @@ mod tests {
         assert!(!c.set_setting("concurrency", "abc"));
         assert!(!c.set_setting("concurrency", "99"));
         assert!(!c.set_setting("engine", "wget"));
+        assert!(!c.set_setting("engine", "aria2c"));
+        assert_eq!(c.engine, "native");
         assert!(!c.set_setting("on_conflict", "delete"));
         assert!(!c.set_setting("prefer_codec", "vp9"));
         // 未加白名单的字段（尤其登录态）不能被改
         assert!(!c.set_setting("cookie", "SESSDATA=evil"));
         assert!(!c.set_setting("mid", "1"));
         assert_eq!(c.concurrency, 4);
+    }
+
+    #[test]
+    fn legacy_aria2c_engine_falls_back_to_native_on_load() {
+        let dir = test_dir("legacy-engine");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"engine":"aria2c","concurrency":4}"#).unwrap();
+        let c = Config::load_from(&path).unwrap();
+        assert_eq!(c.engine, "native");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

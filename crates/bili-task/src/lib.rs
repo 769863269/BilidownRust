@@ -353,6 +353,61 @@ impl TaskQueue {
         id
     }
 
+    /// 恢复一个持久化任务（进程重启后用）。
+    ///
+    /// - `state` 为恢复后的初始状态：`Queued`/`Running` 会按排队处理并立即尝试启动
+    ///   （上次退出时仍在下载/等待的任务，重启继续）；`Paused` / `Failed` 只登记快照，
+    ///   等用户点「继续/重试」再运行。
+    /// - `progress` 是上次保存的进度，让界面在任务重新跑起来之前先显示断点；
+    ///   `speed_bps` 恒清 0（进程重启后没有实时速度）。
+    /// - 返回新的任务 id（队列的 id 计数器不跨进程持久化，调用方负责重建元数据映射）。
+    pub fn restore_task<F, Fut>(
+        &self,
+        spec: TaskSpec,
+        state: TaskState,
+        progress: Progress,
+        job: F,
+    ) -> TaskId
+    where
+        F: Fn(Reporter, Arc<AtomicBool>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let boxed: Job = Arc::new(move |reporter, cancel| {
+            let fut = job(reporter, cancel);
+            Box::pin(fut) as Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        });
+        // Running 不可能跨越进程存活，按排队处理；Done/Cancelled 本就不该被持久化，
+        // 万一出现按暂停处理，不自动重新下载。
+        let (initial, start) = match state {
+            TaskState::Queued | TaskState::Running => (TaskState::Queued, true),
+            TaskState::Paused => (TaskState::Paused, false),
+            TaskState::Failed(e) => (TaskState::Failed(e), false),
+            TaskState::Done | TaskState::Cancelled => (TaskState::Paused, false),
+        };
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let dest = Arc::new(Mutex::new(spec.dest.clone()));
+        let handle = Arc::new(TaskHandle {
+            id,
+            spec,
+            dest,
+            state: Mutex::new(initial),
+            progress: Arc::new(Mutex::new(Progress { speed_bps: 0.0, ..progress })),
+            cancel: Mutex::new(None),
+            job: boxed,
+            started: AtomicBool::new(false),
+            auto_retries: AtomicU32::new(0),
+            running: AtomicBool::new(false),
+        });
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.push(handle.clone());
+        }
+        if start {
+            self.spawn_run(handle);
+        }
+        emit(&self.inner);
+        id
+    }
+
     fn spawn_run(&self, handle: Arc<TaskHandle>) {
         let inner = self.inner.clone();
         tokio::spawn(async move {

@@ -721,6 +721,49 @@ pub fn extract_bvid(input: &str) -> Option<String> {
     re.find(input).map(|m| m.as_str().to_string())
 }
 
+/// 从任意输入中提取 av 号（形如 `av170001` 或链接 `/video/av170001`）。
+pub fn extract_aid(input: &str) -> Option<u64> {
+    let re = regex::Regex::new(r"(?i)(?:^|[^0-9a-zA-Z])av(\d+)(?:[^0-9]|$)").ok()?;
+    re.captures(input)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+}
+
+/// 把任意输入解析成 BV 号：BV 号、av 号、B 站视频链接（含 av 形式）、
+/// 以及 b23.tv 短链（跟随 302 跳转后取最终 URL 中的 BV/av 号）。
+pub async fn resolve_bvid(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    if let Some(bv) = extract_bvid(trimmed) {
+        return Ok(bv);
+    }
+    if let Some(aid) = extract_aid(trimmed) {
+        return Ok(bili_core::av_to_bv(aid)?);
+    }
+    let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    if is_url {
+        // 短链（b23.tv / bili2233.cn 等）：需要一个跟随重定向的客户端。
+        let http = reqwest::Client::builder()
+            .user_agent(UA)
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        let resp = http
+            .get(trimmed)
+            .header(REFERER, "https://www.bilibili.com/")
+            .send()
+            .await?;
+        let final_url = resp.url().to_string();
+        if let Some(bv) = extract_bvid(&final_url) {
+            return Ok(bv);
+        }
+        if let Some(aid) = extract_aid(&final_url) {
+            return Ok(bili_core::av_to_bv(aid)?);
+        }
+    }
+    Err(BiliError::InvalidInput(
+        "未能在输入中找到 BV/av 号（支持 BV 号、av 号、B 站链接与 b23.tv 短链）".into(),
+    ))
+}
+
 pub fn extract_aid_from_bvid(bvid: &str) -> Result<u64> {
     Ok(bv_to_av(bvid)?)
 }
@@ -930,5 +973,37 @@ mod tests {
         assert_eq!(s.preview_len(), 0);
         assert_eq!(s.ep_count, 0);
         assert!(!s.is_truncated());
+    }
+
+    #[test]
+    fn extracts_avid_from_various_inputs() {
+        assert_eq!(extract_aid("av170001"), Some(170001));
+        assert_eq!(
+            extract_aid("https://www.bilibili.com/video/av170001/?p=2"),
+            Some(170001)
+        );
+        assert_eq!(extract_aid("AV123"), Some(123));
+        assert_eq!(extract_aid("BV17x411w7KC"), None);
+        assert_eq!(extract_aid("https://example.com/video/av"), None);
+    }
+
+    #[test]
+    fn extracts_bvid_from_urls() {
+        assert_eq!(
+            extract_bvid("BV17x411w7KC").as_deref(),
+            Some("BV17x411w7KC")
+        );
+        assert_eq!(
+            extract_bvid("https://www.bilibili.com/video/BV1eagBz3E1S/?p=1").as_deref(),
+            Some("BV1eagBz3E1S")
+        );
+    }
+
+    /// 本地可判定的输入形式（不访问网络）；短链需要访问网络，不在单测里覆盖。
+    #[tokio::test]
+    async fn resolve_bvid_handles_local_forms() {
+        assert_eq!(resolve_bvid("av170001").await.unwrap(), "BV17x411w7KC");
+        assert_eq!(resolve_bvid("BV17x411w7KC").await.unwrap(), "BV17x411w7KC");
+        assert!(resolve_bvid("not-a-bili-id").await.is_err());
     }
 }

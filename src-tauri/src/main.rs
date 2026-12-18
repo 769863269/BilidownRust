@@ -18,6 +18,7 @@ use bili_core::naming::NamingContext;
 use bili_core::{Config, DownloadKind};
 use bili_store::History;
 use serde::Serialize;
+use tauri::Manager;
 
 use download::{default_stem_template, out_root, DownloadManager, GuiJob};
 
@@ -71,7 +72,7 @@ async fn parse_video(bv: String) -> Result<ParseResult, String> {
 }
 
 async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
-    let bvid = bili_api::extract_bvid(bv).ok_or_else(|| anyhow::anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = bili_api::resolve_bvid(bv).await?;
     let (cfg, _) = Config::load_robust().unwrap_or_default();
     let mut client = BiliClient::new_with_fingerprint().await?;
     if cfg.is_logged_in() {
@@ -644,11 +645,55 @@ fn ui_ready(window: tauri::WebviewWindow) -> Result<(), String> {
     window.show().map_err(|e| e.to_string())
 }
 
+/// 关窗确认：有未完成任务（下载中/排队/已暂停）时弹原生确认框。
+/// 返回 true 表示允许退出（任务已持久化），false 表示留在应用继续下载。
+fn confirm_close(active: usize, paused: usize) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+        };
+        let mut text = format!("还有 {} 个任务正在下载或排队", active);
+        if paused > 0 {
+            text.push_str(&format!("，{} 个任务已暂停", paused));
+        }
+        text.push_str(
+            "。\n\n退出后任务会保留，下次启动自动继续未完成的任务（已暂停的保持暂停）。\n\n确定要退出吗？",
+        );
+        let text = HSTRING::from(text);
+        let title = HSTRING::from("Bilidown Rust");
+        let result = unsafe {
+            MessageBoxW(None, &text, &title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+        };
+        result == IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (active, paused);
+        true
+    }
+}
+
 fn main() {
     let mgr = Arc::new(DownloadManager::new());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(mgr.clone())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let mgr = window.state::<Arc<DownloadManager>>();
+                let (active, paused) = mgr.unfinished_counts();
+                if active > 0 || paused > 0 {
+                    if confirm_close(active, paused) {
+                        // 退出前把最新进度落盘，下次启动继续
+                        mgr.persist_now();
+                    } else {
+                        api.prevent_close();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             parse_video,
             download_start,
@@ -707,6 +752,11 @@ fn main() {
             // 进度推送：快照有变化就推 `dl-snap`（含终态收尾那次）
             let handle = app.handle().clone();
             let mgr2 = mgr.clone();
+            // 恢复上次退出时未完成的任务（restore 内部会 tokio::spawn，必须在运行时上下文里执行）
+            let mgr_restore = mgr.clone();
+            tauri::async_runtime::spawn(async move {
+                mgr_restore.load_persisted();
+            });
             tauri::async_runtime::spawn(async move {
                 download::poll_loop(mgr2, move |snaps| {
                     let _ = tauri::Emitter::emit(&handle, "dl-snap", &snaps);

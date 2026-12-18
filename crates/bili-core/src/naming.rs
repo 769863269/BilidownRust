@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Local, TimeZone};
+use serde::{Deserialize, Serialize};
 
 /// 非法文件名字符（Windows 与通用平台交集）。
 const ILLEGAL_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
@@ -66,7 +67,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// 命名上下文：模板里每个变量都从这里取值。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NamingContext {
     /// 视频 / 分P / 单集的标题。
     pub title: String,

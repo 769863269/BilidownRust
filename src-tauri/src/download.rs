@@ -7,14 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bili_api::BiliClient;
 use bili_core::naming::NamingContext;
 use bili_core::{Config, DownloadKind};
 use bili_store::{DownloadedRecord, History};
-use bili_task::{Reporter, Stage, TaskQueue, TaskSpec, TaskState};
+use bili_task::{Progress, Reporter, Stage, TaskQueue, TaskSpec, TaskState};
 use downloader::{container_for_codec, DownloadOptions, Downloader, MuxEvent, Muxer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const REFERER: &str = "https://www.bilibili.com/";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -42,12 +43,16 @@ pub fn default_stem_template(kind: DownloadKind) -> &'static str {
 }
 
 /// GUI 提交的下载任务描述（前端只传轻量参数，此处组装完整上下文）
-#[derive(Clone)]
+///
+/// 该结构会原样持久化到 tasks.json（见 [`DownloadManager`]），
+/// 因此除运行时共享单元 `cid_cell` 外都必须可序列化。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiJob {
     pub bvid: String,
     pub cid: u64,
     /// 合集条目解析时拿不到 cid（为 0），下载阶段补拉后回写到这个共享单元，
     /// 让任务列表的「CID」字段在运行中更新为真实值。
+    #[serde(skip)]
     pub cid_cell: Arc<Mutex<u64>>,
     /// 下载类型标签（单视频/分 P/合集），仅用于任务列表展示
     pub kind_label: String,
@@ -88,26 +93,73 @@ pub struct TaskDto {
 #[derive(Debug, Clone)]
 struct TaskMeta {
     title: String,
-    bvid: String,
-    cid: Arc<Mutex<u64>>,
-    kind: String,
-    prefer_qn: i64,
-    prefer_codec: String,
     added_at: String,
+    job: GuiJob,
+}
+
+/// 落盘的未完成任务记录。
+///
+/// 只持久化非终态任务（Queued/Running/Paused/Failed）；Done/Cancelled 由
+/// 「已下载」历史与磁盘文件承载。`state` 取值：`queued`（上次在下载/排队，
+/// 重启后自动继续）、`paused`、`failed`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTask {
+    job: GuiJob,
+    title: String,
+    added_at: String,
+    state: String,
+    error: Option<String>,
+    dest: String,
+    cid: u64,
+    downloaded: u64,
+    total: u64,
+}
+
+/// 任务列表文件名（与 config.json / history.jsonl 同目录）。
+const TASKS_FILE: &str = "tasks.json";
+
+fn tasks_path() -> PathBuf {
+    History::default_path().with_file_name(TASKS_FILE)
+}
+
+/// 持久化节流状态：状态/元信息变化立即落盘；纯进度变化最多每 3 秒一次。
+#[derive(Debug, Clone)]
+struct PersistTracker {
+    state_sig: String,
+    data_sig: String,
+    last_write: Instant,
+}
+
+impl Default for PersistTracker {
+    fn default() -> Self {
+        Self { state_sig: String::new(), data_sig: String::new(), last_write: Instant::now() }
+    }
 }
 
 /// 下载管理器：包装 TaskQueue，记录 id → 标题映射
 pub struct DownloadManager {
     queue: TaskQueue,
     meta: Mutex<std::collections::HashMap<u64, TaskMeta>>,
+    /// 落盘互斥：命令线程与事件推送线程可能同时触发持久化。
+    persist_lock: Mutex<()>,
+    tracker: Mutex<PersistTracker>,
+    /// 任务列表持久化路径（测试可指向临时文件）。
+    tasks_file: PathBuf,
 }
 
 impl DownloadManager {
     pub fn new() -> Self {
+        Self::with_tasks_file(tasks_path())
+    }
+
+    fn with_tasks_file(tasks_file: PathBuf) -> Self {
         Self {
             // 并发 2：与 CLI 批量模式一致，太高会触发 B 站风控
             queue: TaskQueue::new(2),
             meta: Mutex::new(std::collections::HashMap::new()),
+            persist_lock: Mutex::new(()),
+            tracker: Mutex::new(PersistTracker::default()),
+            tasks_file,
         }
     }
 
@@ -115,12 +167,8 @@ impl DownloadManager {
     pub fn submit(&self, job: GuiJob, title: String) -> anyhow::Result<u64> {
         let meta = TaskMeta {
             title: title.clone(),
-            bvid: job.bvid.clone(),
-            cid: job.cid_cell.clone(),
-            kind: job.kind_label.clone(),
-            prefer_qn: job.prefer_qn,
-            prefer_codec: job.prefer_codec.clone(),
             added_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            job: job.clone(),
         };
         let spec = TaskSpec::new(title.clone(), PathBuf::from("."));
         let id = self.queue.submit(spec, move |reporter, cancel| {
@@ -130,9 +178,156 @@ impl DownloadManager {
             }
         });
         self.meta.lock().unwrap().insert(id, meta);
+        self.persist_now();
         Ok(id)
     }
 
+    /// 启动时恢复上次未完成任务（须在 tokio 运行时上下文中调用）。
+    ///
+    /// 语义：上次退出时 Queued/Running 的任务自动重新排队续传（引擎按 `.partN` 断点续传）；
+    /// Paused 保持暂停；Failed 保持失败（等用户重试）。损坏的 tasks.json 只告警不崩溃。
+    pub fn load_persisted(&self) {
+        let path = self.tasks_file.clone();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => return, // 首次启动 / 文件不存在
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        if text.trim().is_empty() {
+            return;
+        }
+        let records: Vec<PersistedTask> = match serde_json::from_str(text) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("⚠️ 任务列表解析失败（已忽略 {}）: {e}", path.display());
+                return;
+            }
+        };
+        for rec in records {
+            let mut job = rec.job;
+            job.cid = rec.cid;
+            job.cid_cell = Arc::new(Mutex::new(rec.cid));
+            let state = match rec.state.as_str() {
+                "paused" => TaskState::Paused,
+                "failed" => TaskState::Failed(
+                    rec.error.clone().unwrap_or_else(|| "上次运行失败".to_string()),
+                ),
+                _ => TaskState::Queued,
+            };
+            let progress = Progress {
+                downloaded: rec.downloaded,
+                total: rec.total,
+                speed_bps: 0.0,
+                stage: match state {
+                    TaskState::Queued => Stage::Queued,
+                    _ => Stage::Transfer,
+                },
+                mux_fraction: 0.0,
+            };
+            let meta = TaskMeta {
+                title: rec.title.clone(),
+                added_at: rec.added_at.clone(),
+                job: job.clone(),
+            };
+            let spec = TaskSpec::new(rec.title.clone(), PathBuf::from(&rec.dest));
+            let id = self.queue.restore_task(spec, state, progress, move |reporter, cancel| {
+                let job = job.clone();
+                async move { run_gui_download(&job, &reporter, cancel).await }
+            });
+            self.meta.lock().unwrap().insert(id, meta);
+        }
+        self.persist_now();
+    }
+
+    /// 立即把当前未完成任务写入 tasks.json（原子替换）。
+    pub fn persist_now(&self) {
+        let _guard = match self.persist_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut out: Vec<PersistedTask> = Vec::new();
+        {
+            let snaps = self.queue.snapshot();
+            let meta = self.meta.lock().unwrap();
+            for t in snaps {
+                let (state, error) = match &t.state {
+                    TaskState::Queued | TaskState::Running => ("queued", None),
+                    TaskState::Paused => ("paused", None),
+                    TaskState::Failed(e) => ("failed", Some(e.clone())),
+                    // 终态不进任务列表文件：完成看「已下载」，取消/移除即清掉分片
+                    TaskState::Done | TaskState::Cancelled => continue,
+                };
+                let Some(m) = meta.get(&t.id) else { continue };
+                let cid = *m.job.cid_cell.lock().unwrap();
+                let mut job = m.job.clone();
+                job.cid = cid;
+                out.push(PersistedTask {
+                    job,
+                    title: m.title.clone(),
+                    added_at: m.added_at.clone(),
+                    state: state.to_string(),
+                    error,
+                    dest: t.dest.to_string_lossy().into_owned(),
+                    cid,
+                    downloaded: t.progress.downloaded,
+                    total: t.progress.total,
+                });
+            }
+        }
+        let json = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".to_string());
+        if let Some(parent) = self.tasks_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.tasks_file.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, json.as_bytes())
+            .and_then(|_| std::fs::rename(&tmp, &self.tasks_file))
+        {
+            eprintln!("⚠️ 任务列表持久化失败（{}）: {e}", self.tasks_file.display());
+        }
+    }
+
+    /// 快照变化时的节流持久化：状态/元信息变化立即写盘；纯进度变化每 3 秒至多一次。
+    fn maybe_persist(&self, snaps: &[TaskDto]) {
+        let mut state_sig = String::new();
+        let mut data_sig = String::new();
+        for s in snaps {
+            state_sig.push_str(&format!(
+                "{}|{}|{}|{}|{};",
+                s.id, s.state, s.error.clone().unwrap_or_default(), s.dest, s.cid
+            ));
+            data_sig.push_str(&format!("{}|{}|{};", s.downloaded, s.total, s.mux_fraction));
+        }
+        let tr = match self.tracker.lock() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        if state_sig == tr.state_sig {
+            if data_sig == tr.data_sig || tr.last_write.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+        }
+        drop(tr);
+        self.persist_now();
+        if let Ok(mut tr) = self.tracker.lock() {
+            tr.state_sig = state_sig;
+            tr.data_sig = data_sig;
+            tr.last_write = Instant::now();
+        }
+    }
+
+    /// 未完成任务数：`(正在下载或排队的数量, 已暂停的数量)`。
+    pub fn unfinished_counts(&self) -> (usize, usize) {
+        let snaps = self.queue.snapshot();
+        let active = snaps
+            .iter()
+            .filter(|t| matches!(t.state, TaskState::Queued | TaskState::Running))
+            .count();
+        let paused = snaps.iter().filter(|t| matches!(t.state, TaskState::Paused)).count();
+        (active, paused)
+    }
+}
+
+impl DownloadManager {
     pub fn snapshot(&self) -> Vec<TaskDto> {
         self.queue
             .snapshot()
@@ -154,11 +349,11 @@ impl DownloadManager {
                 TaskDto {
                     id: t.id,
                     title,
-                    bvid: m.as_ref().map(|m| m.bvid.clone()).unwrap_or_default(),
-                    cid: m.as_ref().map(|m| *m.cid.lock().unwrap()).unwrap_or(0),
-                    kind: m.as_ref().map(|m| m.kind.clone()).unwrap_or_default(),
-                    prefer_qn: m.as_ref().map(|m| m.prefer_qn).unwrap_or(0),
-                    prefer_codec: m.as_ref().map(|m| m.prefer_codec.clone()).unwrap_or_default(),
+                    bvid: m.as_ref().map(|m| m.job.bvid.clone()).unwrap_or_default(),
+                    cid: m.as_ref().map(|m| *m.job.cid_cell.lock().unwrap()).unwrap_or(0),
+                    kind: m.as_ref().map(|m| m.job.kind_label.clone()).unwrap_or_default(),
+                    prefer_qn: m.as_ref().map(|m| m.job.prefer_qn).unwrap_or(0),
+                    prefer_codec: m.as_ref().map(|m| m.job.prefer_codec.clone()).unwrap_or_default(),
                     added_at: m.as_ref().map(|m| m.added_at.clone()).unwrap_or_default(),
                     dest: t.dest.to_string_lossy().into_owned(),
                     state: state.to_string(),
@@ -175,25 +370,42 @@ impl DownloadManager {
     }
 
     pub fn cancel(&self, id: u64) -> bool {
-        self.queue.cancel(id)
+        let ok = self.queue.cancel(id);
+        if ok {
+            self.persist_now();
+        }
+        ok
     }
 
     pub fn pause(&self, id: u64) -> bool {
-        self.queue.pause(id)
+        let ok = self.queue.pause(id);
+        if ok {
+            self.persist_now();
+        }
+        ok
     }
 
     pub fn resume(&self, id: u64) -> bool {
-        self.queue.resume(id)
+        let ok = self.queue.resume(id);
+        if ok {
+            self.persist_now();
+        }
+        ok
     }
 
     pub fn retry(&self, id: u64) -> bool {
-        self.queue.retry(id)
+        let ok = self.queue.retry(id);
+        if ok {
+            self.persist_now();
+        }
+        ok
     }
 
     /// 移除一条终态任务记录。
     pub fn remove(&self, id: u64) -> bool {
         if self.queue.remove(id) {
             self.meta.lock().unwrap().remove(&id);
+            self.persist_now();
             true
         } else {
             false
@@ -229,6 +441,7 @@ where
         let snap = mgr.snapshot();
         let encoded = serde_json::to_vec(&snap).unwrap_or_default();
         if last.as_deref() != Some(encoded.as_slice()) {
+            mgr.maybe_persist(&snap);
             emit(snap);
             last = Some(encoded);
         }
@@ -561,4 +774,106 @@ async fn run_gui_download(
     reporter.report(grand, grand, 0.0);
     // TaskQueue 会把 Ok(()) 标记为 Done，这里不再手动 set_stage
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job() -> GuiJob {
+        GuiJob {
+            bvid: "BV1xx411c7mD".into(),
+            cid: 1001,
+            cid_cell: Arc::new(Mutex::new(1001)),
+            kind_label: "单视频".into(),
+            ctx: NamingContext::default(),
+            template: "%title%".into(),
+            folder: String::new(),
+            base_dir: std::env::temp_dir(),
+            prefer_qn: 80,
+            prefer_codec: "avc1".into(),
+            on_conflict: "timestamp".into(),
+            cover_url: String::new(),
+        }
+    }
+
+    fn temp_tasks_file(tag: &str) -> PathBuf {
+        // 测试进程对 %TEMP% 的写入可能被策略拒绝（os error 5），
+        // 改用测试可执行文件旁的临时目录（构建目录，必然可写）。
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("bilidown-tasks-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("tasks.json")
+    }
+
+    #[test]
+    fn persists_and_restores_unfinished_tasks() {
+        let path = temp_tasks_file("roundtrip");
+        let job = sample_job();
+        // 暂停 / 失败两条不触发 tokio::spawn 的任务（queued 会自动启动下载，另测）。
+        let records = vec![
+            PersistedTask {
+                job: job.clone(),
+                title: "暂停的任务".into(),
+                added_at: "2026-01-01 00:00:00".into(),
+                state: "paused".into(),
+                error: None,
+                dest: "D:/out/a.mp4".into(),
+                cid: 1001,
+                downloaded: 1024,
+                total: 2048,
+            },
+            PersistedTask {
+                job,
+                title: "失败的任务".into(),
+                added_at: "2026-01-01 00:00:01".into(),
+                state: "failed".into(),
+                error: Some("网络错误".into()),
+                dest: "D:/out/b.mp4".into(),
+                cid: 1001,
+                downloaded: 0,
+                total: 0,
+            },
+        ];
+        std::fs::write(&path, serde_json::to_string(&records).unwrap()).unwrap();
+
+        let mgr = DownloadManager::with_tasks_file(path.clone());
+        mgr.load_persisted();
+        let snaps = mgr.snapshot();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].title, "暂停的任务");
+        assert_eq!(snaps[0].state, "paused");
+        assert_eq!(snaps[0].downloaded, 1024);
+        assert_eq!(snaps[0].total, 2048);
+        assert_eq!(snaps[0].cid, 1001);
+        assert_eq!(snaps[0].dest, "D:/out/a.mp4");
+        assert_eq!(snaps[1].title, "失败的任务");
+        assert_eq!(snaps[1].state, "failed");
+        assert_eq!(snaps[1].error.as_deref(), Some("网络错误"));
+        assert_eq!(mgr.unfinished_counts(), (0, 1));
+
+        // 恢复后的任务可再次持久化，且内容保持可读格式
+        mgr.persist_now();
+        let again: Vec<PersistedTask> = serde_json::from_str(
+            &std::fs::read_to_string(&path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0].state, "paused");
+        assert_eq!(again[1].state, "failed");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupted_tasks_file_is_ignored_without_panic() {
+        let path = temp_tasks_file("corrupt");
+        std::fs::write(&path, "{ not valid json").unwrap();
+        let mgr = DownloadManager::with_tasks_file(path.clone());
+        mgr.load_persisted();
+        assert!(mgr.snapshot().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 }

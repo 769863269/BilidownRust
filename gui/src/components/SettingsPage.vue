@@ -18,7 +18,7 @@ const CONFIG_KEYS_HINT: Record<string, string> = {
   write_nfo: "是否为每个视频写入 NFO 元数据",
   save_cover: "是否保存封面图片",
   save_danmaku: "是否保存弹幕（ASS 字幕）",
-  engine: "native = 内置引擎（支持多线程+断点续传）；aria2c = 外部 aria2c",
+  engine: "当前仅内置 Rust 引擎（native），支持分片多线程与断点续传",
   ffmpeg_path: "ffmpeg 可执行文件路径；留空 = 自动探测 PATH 与常见位置",
 };
 
@@ -43,7 +43,7 @@ const CONFLICT_OPTIONS: { value: string; label: string }[] = [
   { value: "timestamp", label: "重名时追加时间戳" }, { value: "overwrite", label: "直接覆盖" },
 ];
 const ENGINE_OPTIONS: { value: string; label: string }[] = [
-  { value: "native", label: "内置引擎（native）" }, { value: "aria2c", label: "外部 aria2c" },
+  { value: "native", label: "内置引擎（native）" },
 ];
 const BOOL_KEYS = new Set(["write_nfo", "save_cover", "save_danmaku"]);
 

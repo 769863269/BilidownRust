@@ -7,6 +7,6 @@ pub mod login;
 pub mod update;
 
 pub use buvid::Buvid;
-pub use client::{extract_bvid, BiliClient, PlayUrlResult, SubtitleTrack};
+pub use client::{extract_aid, extract_bvid, resolve_bvid, BiliClient, PlayUrlResult, SubtitleTrack};
 pub use error::BiliError;
 pub use login::{extract_cookie_value, LoginClient, PollState, QrCode, LOGIN_COOKIE_KEYS};

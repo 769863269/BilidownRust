@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use bili_api::{extract_bvid, BiliClient, LoginClient, PollState};
+use bili_api::{resolve_bvid, BiliClient, LoginClient, PollState};
 use bili_core::{av_to_bv, bv_to_av, sign_query, Config, WbiKeys};
 use bili_task::{TaskQueue, TaskSpec, TaskState};
 use downloader::{container_for_codec, DownloadOptions, Downloader, MuxEvent, Muxer};
@@ -248,7 +248,7 @@ async fn cmd_audio(args: &[String]) -> Result<()> {
 async fn cmd_danmaku(args: &[String]) -> Result<()> {
     let input = args.first().ok_or_else(|| anyhow!("请提供 B 站链接或 BV 号"))?;
     let out_dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
     let client = BiliClient::new()?;
     let info = client.get_video_info(&bvid).await?;
     println!("标题: {}", info.title);
@@ -287,7 +287,7 @@ fn sanitize_title(title: &str) -> String {
 async fn cmd_subtitle(args: &[String]) -> Result<()> {
     let input = args.first().ok_or_else(|| anyhow!("请提供 B 站链接或 BV 号"))?;
     let out_dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
 
     let mut client = BiliClient::new()?;
     let cookie = std::env::var("BILI_COOKIE").unwrap_or_default();
@@ -325,7 +325,7 @@ async fn cmd_subtitle(args: &[String]) -> Result<()> {
 async fn cmd_cover(args: &[String]) -> Result<()> {
     let input = args.first().ok_or_else(|| anyhow!("请提供 B 站链接或 BV 号"))?;
     let out_dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
     let client = BiliClient::new()?;
     let info = client.get_video_info(&bvid).await?;
     println!("标题: {}", info.title);
@@ -436,10 +436,10 @@ async fn cmd_batch(args: &[String]) -> Result<()> {
     let mut skipped: Vec<String> = Vec::new();
     for raw in &inputs {
         // 单个链接解析失败不该让整批中止，记下来最后一起报告
-        let bvid = match extract_bvid(raw) {
-            Some(b) => b,
-            None => {
-                skipped.push(format!("{raw}（无法识别 BV 号）"));
+        let bvid = match resolve_bvid(raw).await {
+            Ok(b) => b,
+            Err(e) => {
+                skipped.push(format!("{raw}（无法识别 BV 号: {e}）"));
                 continue;
             }
         };
@@ -573,7 +573,7 @@ async fn cmd_batch(args: &[String]) -> Result<()> {
 async fn cmd_nfo(args: &[String]) -> Result<()> {
     let input = args.first().ok_or_else(|| anyhow!("请提供 B 站链接或 BV 号"))?;
     let out_dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
 
     let client = BiliClient::new()?;
     let mut info = client.get_video_info(&bvid).await?;
@@ -946,7 +946,7 @@ async fn shutdown_after_download() {
 async fn resolve(
     input: &str,
 ) -> Result<(String, bili_core::VideoInfo, bili_api::PlayUrlResult)> {
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
     println!("提取 BV 号: {bvid}  (av{})", bv_to_av(&bvid)?);
     let mut client = client_with_login().await?;
     client.refresh_wbi_keys().await?;
@@ -1098,7 +1098,7 @@ async fn fetch_season_episodes(
 
 async fn cmd_parse(args: &[String]) -> Result<()> {
     let input = args.first().ok_or_else(|| anyhow!("请提供 B 站链接或 BV 号"))?;
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
     let mut client = client_with_login().await?;
     client.refresh_wbi_keys().await?;
     let info = client.get_video_info(&bvid).await?;
@@ -1221,7 +1221,7 @@ async fn cmd_download(args: &[String]) -> Result<()> {
     }
 
     // 1. 解析视频 + 拉全集（合集预览被截断时走分页接口）
-    let bvid = extract_bvid(input).ok_or_else(|| anyhow!("未能在输入中找到 BV 号"))?;
+    let bvid = resolve_bvid(input).await?;
     let mut client = client_with_login().await?;
     client.refresh_wbi_keys().await?;
     let info = client.get_video_info(&bvid).await?;

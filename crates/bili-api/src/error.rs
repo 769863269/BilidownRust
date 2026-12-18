@@ -12,7 +12,8 @@ pub enum BiliError {
     MissingField(String),
     #[error("BV/av 转换失败: {0}")]
     Bvid(#[from] bili_core::BvidError),
+    #[error("{0}")]
+    InvalidInput(String),
 }
 
 pub type Result<T> = std::result::Result<T, BiliError>;
-
