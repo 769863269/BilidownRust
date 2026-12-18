@@ -63,6 +63,14 @@ const loadError = ref("");
 const settings = ref<SettingsDto | null>(null);
 const drafts = ref<Record<string, string>>({});
 const saving = ref(false);
+const logDir = ref("");
+
+async function loadLogDir() {
+  try { logDir.value = await invoke<string>("log_dir_path"); } catch (e) { notify(String(e)); }
+}
+async function openLogDir() {
+  try { await invoke("open_log_dir"); } catch (e) { notify(String(e)); }
+}
 
 const originals = computed<Record<string, string>>(() =>
   Object.fromEntries((settings.value?.items ?? []).map(i => [i.key, i.value]))
@@ -139,7 +147,7 @@ async function pickFfmpeg(key: string) {
   } catch (e) { notify(`打开文件选择器失败：${String(e)}`); }
 }
 
-onMounted(loadSettings);
+onMounted(() => { loadSettings(); loadLogDir(); });
 defineExpose({ loadSettings });
 </script>
 
@@ -260,6 +268,21 @@ defineExpose({ loadSettings });
         <p v-else-if="group.title === '下载引擎' && !allKeys.includes('engine') && !allKeys.includes('ffmpeg_path') && extraKeys.length === 0" class="dim sub">
           未返回设置项
         </p>
+      </div>
+
+      <div class="card setting-group logs-card">
+        <h3>日志</h3>
+        <div class="setting-row">
+          <label>
+            <span class="setting-name">运行日志</span>
+            <span class="hint">解析/下载失败与关键事件记录在日志目录，排障时附上日志文件即可</span>
+          </label>
+          <div class="setting-input">
+            <input :value="logDir" readonly />
+            <button class="ghost" @click="loadLogDir">刷新路径</button>
+          </div>
+          <button class="primary small" @click="openLogDir">打开日志目录</button>
+        </div>
       </div>
     </template>
     <div v-else class="card state-card">

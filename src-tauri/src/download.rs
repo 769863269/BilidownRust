@@ -17,6 +17,14 @@ use bili_task::{Progress, Reporter, Stage, TaskQueue, TaskSpec, TaskState};
 use downloader::{container_for_codec, DownloadOptions, Downloader, MuxEvent, Muxer};
 use serde::{Deserialize, Serialize};
 
+use crate::logging;
+
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        logging::warn(&format!($($arg)*))
+    };
+}
+
 const REFERER: &str = "https://www.bilibili.com/";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -165,6 +173,10 @@ impl DownloadManager {
 
     /// 提交任务；返回任务 id
     pub fn submit(&self, job: GuiJob, title: String) -> anyhow::Result<u64> {
+        logging::info(&format!(
+            "提交下载任务: bvid={} title={} prefer_qn={} prefer_codec={}",
+            job.bvid, title, job.prefer_qn, job.prefer_codec
+        ));
         let meta = TaskMeta {
             title: title.clone(),
             added_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -173,9 +185,7 @@ impl DownloadManager {
         let spec = TaskSpec::new(title.clone(), PathBuf::from("."));
         let id = self.queue.submit(spec, move |reporter, cancel| {
             let job = job.clone();
-            async move {
-                run_gui_download(&job, &reporter, cancel).await
-            }
+            async move { run_task(job, reporter, cancel).await }
         });
         self.meta.lock().unwrap().insert(id, meta);
         self.persist_now();
@@ -199,7 +209,7 @@ impl DownloadManager {
         let records: Vec<PersistedTask> = match serde_json::from_str(text) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("⚠️ 任务列表解析失败（已忽略 {}）: {e}", path.display());
+                log_warn!("⚠️ 任务列表解析失败（已忽略 {}）: {e}", path.display());
                 return;
             }
         };
@@ -232,7 +242,7 @@ impl DownloadManager {
             let spec = TaskSpec::new(rec.title.clone(), PathBuf::from(&rec.dest));
             let id = self.queue.restore_task(spec, state, progress, move |reporter, cancel| {
                 let job = job.clone();
-                async move { run_gui_download(&job, &reporter, cancel).await }
+                async move { run_task(job, reporter, cancel).await }
             });
             self.meta.lock().unwrap().insert(id, meta);
         }
@@ -282,7 +292,7 @@ impl DownloadManager {
         if let Err(e) = std::fs::write(&tmp, json.as_bytes())
             .and_then(|_| std::fs::rename(&tmp, &self.tasks_file))
         {
-            eprintln!("⚠️ 任务列表持久化失败（{}）: {e}", self.tasks_file.display());
+            log_warn!("⚠️ 任务列表持久化失败（{}）: {e}", self.tasks_file.display());
         }
     }
 
@@ -526,6 +536,29 @@ impl NameStyle {
 }
 
 /// 单个 GUI 下载任务：与 CLI download_item_to 同构
+///
+/// 包装 `run_gui_download`：失败时把原始错误链写入持久日志，
+/// 并把优先级语义化后的文案（P1-8 错误分类）返回给任务队列展示。
+async fn run_task(
+    job: GuiJob,
+    reporter: Reporter,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    match run_gui_download(&job, &reporter, cancel).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let raw = format!("{e:#}");
+            if raw.contains("取消") || raw.contains("暂停") {
+                // 用户主动暂停/取消不是故障，保持原文案
+                logging::info(&format!("任务中断（暂停/取消）（{}）: {raw}", job.bvid));
+                return Err(anyhow::anyhow!(raw));
+            }
+            logging::error(&format!("下载任务失败（{}）: {raw}", job.bvid));
+            Err(anyhow::anyhow!(bili_core::user_error::classify(&raw)))
+        }
+    }
+}
+
 async fn run_gui_download(
     job: &GuiJob,
     reporter: &Reporter,
@@ -702,7 +735,7 @@ async fn run_gui_download(
     if cfg.save_video_only {
         let silent_dest = out_dir.join(format!("{stem}.video.m4s"));
         if let Err(e) = tokio::fs::copy(&tmp_video, &silent_dest).await {
-            eprintln!("⚠️ 无声视频导出失败: {e}");
+            log_warn!("⚠️ 无声视频导出失败: {e}");
         }
     }
     if cfg.save_audio && a_size > 0 {
@@ -710,10 +743,10 @@ async fn run_gui_download(
         match Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path))) {
             Ok(muxer) => {
                 if let Err(e) = muxer.extract_audio(&tmp_audio, &mp3_dest, |_| {}).await {
-                    eprintln!("⚠️ MP3 音频导出失败: {e:#}");
+                    log_warn!("⚠️ MP3 音频导出失败: {e:#}");
                 }
             }
-            Err(e) => eprintln!("⚠️ MP3 音频导出失败（缺少 ffmpeg）: {e:#}"),
+            Err(e) => log_warn!("⚠️ MP3 音频导出失败（缺少 ffmpeg）: {e:#}"),
         }
     }
     tokio::fs::remove_file(&tmp_video).await.ok();
@@ -724,7 +757,7 @@ async fn run_gui_download(
         let cover_dest = out_dir.join(format!("{stem}.jpg"));
         let url = bili_content::normalize_cover_url(cover_url);
         if let Err(e) = bili_content::download_cover(&url, &cover_dest).await {
-            eprintln!("⚠️ 封面下载失败: {e:#}");
+            log_warn!("⚠️ 封面下载失败: {e:#}");
         }
     }
     if cfg.write_nfo || cfg.save_danmaku || cfg.save_danmaku_xml || cfg.save_subtitle {
@@ -734,7 +767,7 @@ async fn run_gui_download(
                 if cfg.write_nfo {
                     let nfo_dest = out_dir.join(format!("{stem}.nfo"));
                     if let Err(e) = bili_content::write_nfo(&info, &nfo_dest).await {
-                        eprintln!("⚠️ NFO 写入失败: {e:#}");
+                        log_warn!("⚠️ NFO 写入失败: {e:#}");
                     }
                 }
                 if cfg.save_danmaku || cfg.save_danmaku_xml {
@@ -750,13 +783,13 @@ async fn run_gui_download(
                                                 let ass = bili_content::danmaku_to_ass(&danmakus);
                                                 let ass_dest = out_dir.join(format!("{stem}.ass"));
                                                 if let Err(e) = tokio::fs::write(&ass_dest, ass).await {
-                                                    eprintln!("⚠️ ASS 弹幕写入失败: {e}");
+                                                    log_warn!("⚠️ ASS 弹幕写入失败: {e}");
                                                 }
                                             }
-                                            Err(e) => eprintln!("⚠️ 弹幕 XML 解析失败: {e:#}"),
+                                            Err(e) => log_warn!("⚠️ 弹幕 XML 解析失败: {e:#}"),
                                         }
                                     }
-                                    Err(e) => eprintln!("⚠️ 读取弹幕 XML 失败: {e}"),
+                                    Err(e) => log_warn!("⚠️ 读取弹幕 XML 失败: {e}"),
                                 }
                             }
                             // 只有不要求保留 XML 时才删除中间文件
@@ -765,7 +798,7 @@ async fn run_gui_download(
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => eprintln!("⚠️ 弹幕下载失败: {e:#}"),
+                        Err(e) => log_warn!("⚠️ 弹幕下载失败: {e:#}"),
                     }
                 }
                 if cfg.save_subtitle {
@@ -776,22 +809,26 @@ async fn run_gui_download(
                                 let lan = if t.lan.trim().is_empty() { "sub".to_string() } else { t.lan.trim().to_string() };
                                 let srt_dest = out_dir.join(format!("{stem}.{lan}.srt"));
                                 if let Err(e) = bili_content::download_subtitle_as_srt(&t.subtitle_url, &srt_dest).await {
-                                    eprintln!("⚠️ 字幕下载失败（{}）: {e:#}", t.lan_doc);
+                                    log_warn!("⚠️ 字幕下载失败（{}）: {e:#}", t.lan_doc);
                                 }
                             }
                         }
-                        Ok(_) => eprintln!("⚠️ 未获取到字幕（可能需要登录或视频没有 CC 字幕）"),
-                        Err(e) => eprintln!("⚠️ 字幕列表获取失败: {e:#}"),
+                        Ok(_) => log_warn!("⚠️ 未获取到字幕（可能需要登录或视频没有 CC 字幕）"),
+                        Err(e) => log_warn!("⚠️ 字幕列表获取失败: {e:#}"),
                     }
                 }
             }
-            Err(e) => eprintln!("⚠️ 视频信息补拉失败（跳过附加内容）: {e:#}"),
+            Err(e) => log_warn!("⚠️ 视频信息补拉失败（跳过附加内容）: {e:#}"),
         }
     }
 
     // 写下载记录。晚于落盘：中途失败的任务不进「已下载」列表；
     // 写失败只警告——视频已在磁盘上
     let vid = format!("{bvid}-{real_cid}");
+    logging::info(&format!(
+        "下载完成: bvid={bvid} cid={real_cid} dest={}",
+        dest.display()
+    ));
     let rec = DownloadedRecord::new(
         ctx.uid,
         &ctx.upnn,
@@ -805,10 +842,10 @@ async fn run_gui_download(
     match History::load() {
         Ok(mut h) => {
             if let Err(e) = h.append(rec) {
-                eprintln!("⚠️ 下载记录写入失败（不影响文件）: {e:#}");
+                log_warn!("⚠️ 下载记录写入失败（不影响文件）: {e:#}");
             }
         }
-        Err(e) => eprintln!("⚠️ 读取历史失败（不影响文件）: {e:#}"),
+        Err(e) => log_warn!("⚠️ 读取历史失败（不影响文件）: {e:#}"),
     }
 
     reporter.report(grand, grand, 0.0);

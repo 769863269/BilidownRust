@@ -5,15 +5,18 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ## ✅ 已完成
 
-### 后端（8 crates，149 单元测试全过，`cargo test --workspace --release`）
-- `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）
+### 后端（8 crates，163 单元测试全过，`cargo test --workspace`）
+- `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）、
+  错误分类 `user_error`（网络/风控/权限/磁盘满/ffmpeg 缺失/视频不存在等 → 面向用户的文案）
 - `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）
 - `bili-content`：弹幕(xml/ass)、CC 字幕转 SRT、封面、NFO、HTTP 流下载
 - `bili-store`：下载历史 jsonl（默认配置目录，回退 exe 同目录；按 vid 去重）
 - `bili-task`：任务队列与并发、暂停/恢复/取消/重试、状态快照含混流进度
 - `downloader`：DASH 分片并发下载 + 断点续传 + ffmpeg 混流/提取音轨
 - `bili-cli`：命令行全功能（parse/download/login/audio/danmaku/subtitle/nfo/batch/mix/setting/history/export/import/srt2txt 等）
-- `src-tauri` GUI 后端：21 个 Tauri 命令（parse_video / download_start / dl_* / login_* / get_settings / set_setting / history_* / open_path / mix_files / extract_audio_file / ui_ready）
+- `src-tauri` GUI 后端：23 个 Tauri 命令（parse_video / download_start / dl_* / login_* / get_settings / set_setting / history_* / open_path / mix_files / extract_audio_file / log_dir_path / open_log_dir / ui_ready）
+- 持久化运行日志 `logging.rs`：配置目录 `logs/bilidown-gui.log`，2MiB 轮转；启动/解析/提交/完成/失败
+  关键事件均落盘；失败任务保留原始错误链，界面展示分类后的文案
 
 ### GUI（Vue3 + Tauri 2 WebView2，六个页面）
 - 下载页：粘贴 BV/av/短链（多行批量）→ 解析卡片 → 分P/合集列表 → 画质/编码选择 → 下载
@@ -35,6 +38,8 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 ### 端到端验证
 - 自动化点击下载多次成功（单P/合集/E01 等，含 1080P 逐级回退、抓包校验）
 - 混流进度在任务页实时显示；「打开目录」幂等（连点只开一个窗口）
+- 错误分类与日志真机验证：输出目录不存在时任务卡片显示分类文案+原始详情，日志写入 `[ERROR] …`；
+  下载成功写入 `[INFO] 提交下载任务`/`[INFO] 下载完成: bvid … dest …`；设置页日志卡片可打开日志目录
 - 新增附加文件真机验证：MP3（82.7MB，44.1kHz stereo）、无声 `.video.m4s`、
   `.ass`（970KB，[Script Info]）、`.xml`（883KB，`<?xml ... chatid>`)；历史按 vid 去重
 - UI 工具页真机验证：混流与转 MP3 经 ffprobe 断言流正确
@@ -44,7 +49,7 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 1. 登录态画质上限依赖 cookie：未登录只能 480P/360P；大会员画质（4K/HDR/Dolby）未实现完整枚举。
 2. 合集/分P 大列表性能：解析 100+P 的合集时一次返回全部 PlanDto，无分页/懒加载。
 3. ffmpeg 220MB 随包：体积大。可选：按需获取 / 静态裁剪 / 精简包。
-4. GUI 错误提示裸文本：下载失败/解析失败只显示 error message，无错误分类与重试引导。
+4. ~~GUI 错误提示裸文本~~ 已处理（2026-12-18）：失败/异常经 `user_error::classify` 转分类文案 + 原始详情，全量落盘日志（设置 → 日志）。
 5. 更新检查：`bili-api` 有 update.rs 骨架，GUI 无检查入口，检查 URL 仍指向占位。
 6. 并发语义：设置项是单任务分片并发连接数；全局同时下载任务数尚未在设置暴露。
 7. GUI 无逐任务重命名、独立封面/弹幕单独任务（需走 CLI 或下载附加开关）。

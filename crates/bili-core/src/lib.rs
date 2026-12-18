@@ -4,6 +4,7 @@ pub mod holiday;
 pub mod models;
 pub mod naming;
 pub mod plan;
+pub mod user_error;
 pub mod wbi;
 
 pub use bvid::{av_to_bv, bv_to_av, BvidError};

@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod download;
+mod logging;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +22,24 @@ use serde::Serialize;
 use tauri::Manager;
 
 use download::{default_stem_template, out_root, DownloadManager, GuiJob};
+
+// ---------- 错误分类 + 日志（P1-8） ----------
+
+/// 把原始错误文本记入日志并转成面向用户的分类文案。
+fn fail_raw(context: &str, raw: &str) -> String {
+    logging::error(&format!("{context}: {raw}"));
+    bili_core::user_error::classify(raw)
+}
+
+/// anyhow 错误：保留完整错误链。
+fn fail(context: &str, e: anyhow::Error) -> String {
+    fail_raw(context, &format!("{e:#}"))
+}
+
+/// 其它 Display 错误（io::Error / String 等）。
+fn fail_display(context: &str, e: impl std::fmt::Display) -> String {
+    fail_raw(context, &e.to_string())
+}
 
 // ---------- 解析 ----------
 
@@ -68,7 +87,8 @@ pub struct QualityDto {
 
 #[tauri::command]
 async fn parse_video(bv: String) -> Result<ParseResult, String> {
-    parse_video_impl(&bv).await.map_err(|e| format!("{e:#}"))
+    logging::info(&format!("parse_video: {bv}"));
+    parse_video_impl(&bv).await.map_err(|e| fail("解析视频", e))
 }
 
 async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
@@ -242,7 +262,7 @@ async fn download_start(
         DownloadKind::MultiPart => format!("{ctx_title} P{index:02}"),
         _ => ctx_title,
     };
-    state.submit(job, display_title).map_err(|e| format!("{e:#}"))
+    state.submit(job, display_title).map_err(|e| fail("提交下载任务", e))
 }
 
 #[tauri::command]
@@ -297,10 +317,10 @@ pub struct QrDto {
 /// 生成登录二维码：passport generate + 本地渲染成 SVG。
 #[tauri::command]
 async fn login_generate() -> Result<QrDto, String> {
-    let login = LoginClient::new().map_err(|e| format!("{e:#}"))?;
-    let qr = login.generate().await.map_err(|e| format!("{e:#}"))?;
+    let login = LoginClient::new().map_err(|e| fail("生成登录二维码", e))?;
+    let qr = login.generate().await.map_err(|e| fail("生成登录二维码", e))?;
     let code = qrcode::QrCode::new(qr.url.as_bytes())
-        .map_err(|e| format!("二维码编码失败: {e}"))?;
+        .map_err(|e| fail_display("二维码编码失败", e))?;
     let svg = code
         .render::<qrcode::render::svg::Color>()
         .module_dimensions(8, 8)
@@ -323,13 +343,13 @@ pub struct LoginPollDto {
 /// 轮询一次登录状态；成功时把 Cookie 写入本地配置。
 #[tauri::command]
 async fn login_poll(key: String) -> Result<LoginPollDto, String> {
-    let login = LoginClient::new().map_err(|e| format!("{e:#}"))?;
-    let st = login.poll_once(&key).await.map_err(|e| format!("{e:#}"))?;
+    let login = LoginClient::new().map_err(|e| fail("登录轮询", e))?;
+    let st = login.poll_once(&key).await.map_err(|e| fail("登录轮询", e))?;
     match st {
         PollState::Success { cookie, mid } => {
-            let mut cfg = Config::load_robust().map_err(|e| format!("{e:#}"))?.0;
+            let mut cfg = Config::load_robust().map_err(|e| fail("保存登录配置", e))?.0;
             cfg.set_login(&cookie, mid);
-            cfg.save_robust().map_err(|e| format!("{e:#}"))?;
+            cfg.save_robust().map_err(|e| fail("保存登录配置", e))?;
             // 顺手校验一次并拿昵称（失败不影响登录结果）
             let mut client = BiliClient::new().map_err(|e| format!("{e:#}"))?;
             client.set_cookie(&cookie);
@@ -380,7 +400,7 @@ pub struct MeDto {
 /// 当前登录状态（nav 校验，能发现 Cookie 已失效）。
 #[tauri::command]
 async fn whoami() -> Result<MeDto, String> {
-    let (cfg, _) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    let (cfg, _) = Config::load_robust().map_err(|e| fail("读取配置", e))?;
     if !cfg.is_logged_in() {
         return Ok(MeDto {
             logged_in: false,
@@ -390,9 +410,9 @@ async fn whoami() -> Result<MeDto, String> {
             level: 0,
         });
     }
-    let mut client = BiliClient::new().map_err(|e| format!("{e:#}"))?;
+    let mut client = BiliClient::new().map_err(|e| fail_display("校验登录状态", e))?;
     client.set_cookie(cfg.cookie.clone());
-    match client.get_nav().await.map_err(|e| format!("{e:#}"))? {
+    match client.get_nav().await.map_err(|e| fail_display("校验登录状态", e))? {
         Some(nav) => Ok(MeDto {
             logged_in: true,
             uid: nav.mid,
@@ -414,9 +434,9 @@ async fn whoami() -> Result<MeDto, String> {
 /// 退出登录：清除本地 Cookie（保留其它设置）。
 #[tauri::command]
 fn logout() -> Result<(), String> {
-    let (mut cfg, path) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    let (mut cfg, path) = Config::load_robust().map_err(|e| fail("退出登录", e))?;
     cfg.clear_login();
-    cfg.save_to(&path).map_err(|e| format!("{e:#}"))?;
+    cfg.save_to(&path).map_err(|e| fail("退出登录", e))?;
     Ok(())
 }
 
@@ -438,7 +458,7 @@ pub struct SettingsDto {
 
 #[tauri::command]
 fn get_settings() -> Result<SettingsDto, String> {
-    let (cfg, path) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    let (cfg, path) = Config::load_robust().map_err(|e| fail("读取设置", e))?;
     Ok(SettingsDto {
         config_path: path.display().to_string(),
         logged_in: cfg.is_logged_in(),
@@ -457,11 +477,11 @@ fn get_settings() -> Result<SettingsDto, String> {
 /// 设置单项（白名单校验在 Config::set_setting）。
 #[tauri::command]
 fn set_setting(key: String, value: String) -> Result<(), String> {
-    let (mut cfg, path) = Config::load_robust().map_err(|e| format!("{e:#}"))?;
+    let (mut cfg, path) = Config::load_robust().map_err(|e| fail("保存设置", e))?;
     if !cfg.set_setting(&key, &value) {
         return Err(format!("无法设置 {key}={value}：键不存在或值非法"));
     }
-    cfg.save_to(&path).map_err(|e| format!("{e:#}"))?;
+    cfg.save_to(&path).map_err(|e| fail("保存设置", e))?;
     Ok(())
 }
 
@@ -489,7 +509,7 @@ pub struct HistoryListDto {
 
 #[tauri::command]
 fn history_list(limit: Option<usize>) -> Result<HistoryListDto, String> {
-    let h = History::load().map_err(|e| format!("{e:#}"))?;
+    let h = History::load().map_err(|e| fail("读取历史", e))?;
     let total = h.records.len();
     let limit = limit.unwrap_or(200).min(total.max(1));
     let start = total.saturating_sub(limit);
@@ -531,7 +551,7 @@ fn desktop_dir() -> PathBuf {
 /// 返回实际写入路径。
 #[tauri::command]
 fn history_export(dest: Option<String>) -> Result<String, String> {
-    let h = History::load().map_err(|e| format!("{e:#}"))?;
+    let h = History::load().map_err(|e| fail("导出历史", e))?;
     if h.records.is_empty() {
         return Err("没有可导出的记录（历史为空）".into());
     }
@@ -542,12 +562,12 @@ fn history_export(dest: Option<String>) -> Result<String, String> {
             desktop_dir().join(format!("bilidown_export_{ts}.bilidownexport"))
         }
     };
-    let text = bili_store::export_bilidown(&h.records).map_err(|e| format!("{e:#}"))?;
+    let text = bili_store::export_bilidown(&h.records).map_err(|e| fail("导出历史", e))?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).ok();
     }
     std::fs::write(&dest, text.as_bytes())
-        .map_err(|e| format!("写入失败（{}）: {e}", dest.display()))?;
+        .map_err(|e| fail_display("写入导出文件", format!("写入失败（{}）: {e}", dest.display())))?;
     Ok(dest.display().to_string())
 }
 
@@ -556,10 +576,10 @@ fn history_export(dest: Option<String>) -> Result<String, String> {
 fn history_import(path: String) -> Result<usize, String> {
     let path = absolutize(path.trim())?;
     let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取文件失败（{}）: {e}", path.display()))?;
-    let incoming = bili_store::import_bilidown(&text).map_err(|e| format!("{e:#}"))?;
-    let mut h = History::load().map_err(|e| format!("{e:#}"))?;
-    h.merge(incoming).map_err(|e| format!("{e:#}"))
+        .map_err(|e| fail_display("读取导入文件", format!("读取文件失败（{}）: {e}", path.display())))?;
+    let incoming = bili_store::import_bilidown(&text).map_err(|e| fail("导入历史", e))?;
+    let mut h = History::load().map_err(|e| fail("导入历史", e))?;
+    h.merge(incoming).map_err(|e| fail("导入历史", e))
 }
 
 /// 用资源管理器打开路径（文件则在所在目录选中该文件）。
@@ -642,7 +662,26 @@ fn absolutize(raw: &str) -> Result<PathBuf, String> {
 /// 空白窗口；等 Vue 挂载完成、界面可渲染后再显示，消除启动白屏。
 #[tauri::command]
 fn ui_ready(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.show().map_err(|e| e.to_string())
+    let r = window.show().map_err(|e| e.to_string());
+    match &r {
+        Ok(()) => logging::info("界面就绪，主窗口已显示"),
+        Err(e) => logging::error(&format!("显示主窗口失败: {e}")),
+    }
+    r
+}
+
+// ---------- 日志（P1-8） ----------
+
+/// 日志目录（前端「设置 → 日志」展示与打开）。
+#[tauri::command]
+fn log_dir_path() -> String {
+    logging::log_dir().to_string_lossy().into_owned()
+}
+
+/// 打开日志目录（复用 open_path：路径幂等防抖 + ShellExecuteW）。
+#[tauri::command]
+fn open_log_dir() -> Result<(), String> {
+    open_path(logging::log_dir().to_string_lossy().into_owned())
 }
 
 /// 关窗确认：有未完成任务（下载中/排队/已暂停）时弹原生确认框。
@@ -699,11 +738,11 @@ async fn mix_files(video: String, audio: String, output: String) -> Result<Strin
     }
     let (cfg, _) = Config::load_robust().unwrap_or_default();
     let muxer = downloader::Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path)))
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| fail("手动混流", e))?;
     muxer
         .mux(&v, Some(&a), &out, |_| {})
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| fail("手动混流", e))?;
     Ok(out.display().to_string())
 }
 
@@ -724,15 +763,16 @@ async fn extract_audio_file(input: String, output: String) -> Result<String, Str
     }
     let (cfg, _) = Config::load_robust().unwrap_or_default();
     let muxer = downloader::Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path)))
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| fail("提取 MP3", e))?;
     muxer
         .extract_audio(&src, &out, |_| {})
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| fail("提取 MP3", e))?;
     Ok(out.display().to_string())
 }
 
 fn main() {
+    logging::init();
     let mgr = Arc::new(DownloadManager::new());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -772,6 +812,8 @@ fn main() {
             open_path,
             mix_files,
             extract_audio_file,
+            log_dir_path,
+            open_log_dir,
             ui_ready
         ])
         .setup(move |app| {
