@@ -1,4 +1,4 @@
-﻿// Bilidown Rust GUI 后端（Tauri 2）
+// Bilidown Rust GUI 后端（Tauri 2）
 //
 // 命令一览：
 // - 解析/下载：parse_video / download_start / dl_list / dl_pause / dl_resume / dl_cancel / dl_retry / dl_remove
@@ -10,7 +10,8 @@
 mod download;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use bili_api::{BiliClient, LoginClient, PollState};
 use bili_core::naming::NamingContext;
@@ -567,11 +568,28 @@ fn history_import(path: String) -> Result<usize, String> {
 ///   整个参数再包一层引号（`"/select,C:\a b\x.mp4"`），explorer 解析失败时
 ///   不会报错，而是退回默认文件夹（用户看到"点了没反应/打开错目录"）。
 /// - ShellExecuteW 的 lpParameters 是原始参数字符串，写什么 explorer 就收到什么。
+///
+/// 幂等防抖：同一路径在 OPEN_PATH_DEBOUNCE 内重复请求（双击、多入口连点）
+/// 只真正打开一次，后续请求直接返回成功，避免弹出多个资源管理器窗口。
+const OPEN_PATH_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// 最近一次成功打开的 `(路径, 时间)`；全局锁同时把并发调用串行化，
+/// 保证「检查—打开—记录」是原子的。
+static OPEN_PATH_GUARD: OnceLock<Mutex<Option<(PathBuf, Instant)>>> = OnceLock::new();
+
 #[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
     let p = absolutize(&path)?;
     if !p.exists() {
         return Err(format!("路径不存在: {}", p.display()));
+    }
+    let guard = OPEN_PATH_GUARD.get_or_init(|| Mutex::new(None));
+    let mut last = guard.lock().map_err(|_| "打开路径状态锁异常".to_string())?;
+    if let Some((prev, at)) = last.as_ref() {
+        if *prev == p && at.elapsed() < OPEN_PATH_DEBOUNCE {
+            // 幂等：刚打开过同一路径，吞掉重复点击
+            return Ok(());
+        }
     }
     #[cfg(windows)]
     {
@@ -596,6 +614,7 @@ fn open_path(path: String) -> Result<(), String> {
         .join()
         .map_err(|_| "Shell 线程异常退出".to_string())?;
         if code > 32 {
+            *last = Some((p, Instant::now()));
             Ok(())
         } else {
             Err(format!("打开失败（ShellExecute 返回值 {code}）"))

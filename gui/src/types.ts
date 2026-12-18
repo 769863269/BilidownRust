@@ -43,6 +43,7 @@ export interface TaskDto {
   total: number;
   speed_bps: number;
   fraction: number;
+  mux_fraction: number;
 }
 export interface QrDto { key: string; svg: string }
 export interface LoginPollDto { state: string; uid: number; uname: string; is_vip: boolean }

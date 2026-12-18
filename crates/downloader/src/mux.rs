@@ -35,6 +35,11 @@ pub enum MuxEvent {
     Log(String),
     /// 处理中（ffmpeg 的 out_time 或帧信息）。
     Processing(String),
+    /// 混流进度：ffmpeg 已处理到的输出时长（秒）与解析到的总时长（秒，未知时为 None）。
+    Progress {
+        processed_secs: f64,
+        duration_secs: Option<f64>,
+    },
     /// 完成。
     Done,
 }
@@ -313,10 +318,18 @@ impl Muxer {
         let mut child = cmd.spawn()?;
         let stderr = child.stderr.take().ok_or_else(|| anyhow!("无法捕获 ffmpeg stderr"))?;
         let mut lines = BufReader::new(stderr).lines();
+        // ffmpeg 会先打印每个输入的 `Duration: HH:MM:SS.xx`，再周期性打印 `time=HH:MM:SS.xx`
+        let mut duration_secs: Option<f64> = None;
         while let Some(line) = lines.next_line().await? {
             debug!("ffmpeg: {line}");
+            if let Some(d) = parse_duration_line(&line) {
+                duration_secs = Some(duration_secs.map_or(d, |old: f64| old.max(d)));
+            }
             let lower = line.to_ascii_lowercase();
             if lower.contains("time=") || lower.contains("frame=") {
+                if let Some(processed_secs) = parse_time_line(&line) {
+                    on_event(MuxEvent::Progress { processed_secs, duration_secs });
+                }
                 on_event(MuxEvent::Processing(line));
             } else if lower.contains("error") || lower.contains("invalid") {
                 warn!("ffmpeg: {line}");
@@ -397,9 +410,53 @@ impl Muxer {
     }
 }
 
+/// 解析 ffmpeg 日志里的 `Duration: HH:MM:SS.xx`（返回秒数）。
+fn parse_duration_line(line: &str) -> Option<f64> {
+    let rest = line.split_once("Duration:")?.1;
+    let token = rest.split(',').next()?.trim();
+    if token.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    parse_hms(token)
+}
+
+/// 解析 ffmpeg 进度行里的 `time=HH:MM:SS.xx`（返回秒数；负数/N/A 返回 None）。
+fn parse_time_line(line: &str) -> Option<f64> {
+    let rest = line.rsplit_once("time=")?.1;
+    let token = rest.split_whitespace().next()?.trim();
+    if token.eq_ignore_ascii_case("N/A") || token.starts_with('-') {
+        return None;
+    }
+    parse_hms(token)
+}
+
+/// `HH:MM:SS.xx` → 秒。
+fn parse_hms(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let secs = h * 3600.0 + m * 60.0 + s;
+    if secs.is_finite() && secs >= 0.0 { Some(secs) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_ffmpeg_duration_and_progress_lines() {
+        let dur_line = "  Duration: 00:23:10.41, start: 0.000000, bitrate: 1301 kb/s";
+        assert!((parse_duration_line(dur_line).unwrap() - (23.0 * 60.0 + 10.41)).abs() < 1e-6);
+        let prog_line = "frame= 1234 fps=0.0 q=-1.0 size=   12345kB time=00:00:41.50 bitrate=2437.5kbits/s speed= 345x";
+        assert!((parse_time_line(prog_line).unwrap() - 41.5).abs() < 1e-6);
+        assert_eq!(parse_duration_line("  Duration: N/A, bitrate: N/A"), None);
+        assert_eq!(parse_time_line("frame=   10 fps=0.0 time=N/A bitrate=N/A"), None);
+        assert_eq!(parse_time_line("frame=   10 time=-00:00:00.02"), None);
+    }
 
     #[test]
     fn container_detection() {

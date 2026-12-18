@@ -13,7 +13,7 @@ use bili_core::naming::NamingContext;
 use bili_core::{Config, DownloadKind};
 use bili_store::{DownloadedRecord, History};
 use bili_task::{Reporter, Stage, TaskQueue, TaskSpec, TaskState};
-use downloader::{container_for_codec, DownloadOptions, Downloader, Muxer};
+use downloader::{container_for_codec, DownloadOptions, Downloader, MuxEvent, Muxer};
 use serde::Serialize;
 
 const REFERER: &str = "https://www.bilibili.com/";
@@ -80,6 +80,8 @@ pub struct TaskDto {
     pub total: u64,
     pub speed_bps: u64,
     pub fraction: f64,
+    /// 混流阶段进度（0.0..=1.0）；仅 stage == "muxing"（或刚结束）时有意义。
+    pub mux_fraction: f64,
 }
 
 /// 提交时记录的任务元信息（队列本身只有状态/进度，不含业务字段）
@@ -161,11 +163,12 @@ impl DownloadManager {
                     dest: t.dest.to_string_lossy().into_owned(),
                     state: state.to_string(),
                     error,
-                    stage: t.progress.stage.label().to_string(),
+                    stage: t.progress.stage.code().to_string(),
                     downloaded: t.progress.downloaded,
                     total: t.progress.total,
                     speed_bps: t.progress.speed_bps as u64,
                     fraction: t.progress.fraction() as f64,
+                    mux_fraction: t.progress.mux_fraction as f64,
                 }
             })
             .collect()
@@ -449,7 +452,20 @@ async fn run_gui_download(
     let audio_arg = if a_size > 0 { Some(tmp_audio.as_path()) } else { None };
     let mux_result = async {
         let muxer = Muxer::resolve(Some(Path::new(&cfg.ffmpeg_path)))?;
-        muxer.mux(&tmp_video, audio_arg, &dest, |_| {}).await
+        let rep = reporter.clone();
+        muxer
+            .mux(&tmp_video, audio_arg, &dest, move |ev| match ev {
+                MuxEvent::Progress { processed_secs, duration_secs } => {
+                    if let Some(duration) = duration_secs {
+                        if duration > 0.0 {
+                            rep.report_mux((processed_secs / duration) as f32);
+                        }
+                    }
+                }
+                MuxEvent::Done => rep.report_mux(1.0),
+                _ => {}
+            })
+            .await
     }
     .await;
     if let Err(e) = mux_result {

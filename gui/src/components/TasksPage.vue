@@ -45,13 +45,18 @@ function codecLabel(codec: string) {
 function isTerminal(s: string) {
   return s === "done" || s === "failed" || s === "cancelled";
 }
+/** 传输已完成、ffmpeg 正在混流（主进度条此时应体现混流进度而不是 100% 字节进度）。 */
+function isMuxing(t: TaskDto) {
+  return t.state === "running" && t.stage === "muxing";
+}
 function toggle(id: number) {
   const next = new Set(expanded.value);
   if (next.has(id)) next.delete(id); else next.add(id);
   expanded.value = next;
 }
 function pct(t: TaskDto) {
-  return (t.fraction * 100).toFixed(1);
+  const f = isMuxing(t) ? Math.min(1, Math.max(0, t.mux_fraction || 0)) : t.fraction;
+  return (f * 100).toFixed(1);
 }
 
 // ---------- 多选与批量操作 ----------
@@ -124,8 +129,27 @@ async function batchRun(cmd: BatchCmd) {
   }
 }
 
+// ---------- 打开目录（幂等：同一路径连点只打开一次） ----------
+
+const OPEN_COOLDOWN_MS = 1500; // 与后端 open_path 的防抖窗口一致
+const opening = ref<Set<string>>(new Set());
+
+function markOpening(key: string, on: boolean) {
+  const next = new Set(opening.value);
+  if (on) next.add(key); else next.delete(key);
+  opening.value = next;
+}
 async function openDir(dest: string) {
-  try { await invoke("open_path", { path: dest }); } catch (e) { notify(String(e)); }
+  if (opening.value.has(dest)) return;
+  markOpening(dest, true);
+  try {
+    await invoke("open_path", { path: dest });
+  } catch (e) {
+    notify(String(e));
+  } finally {
+    // 冷却期结束后才允许再次点击；期间后端也会吞掉重复请求
+    setTimeout(() => markOpening(dest, false), OPEN_COOLDOWN_MS);
+  }
 }
 async function act(id: number, cmd: string, state: string) {
   const done = await taskAct(id, cmd);
@@ -194,7 +218,7 @@ async function act(id: number, cmd: string, state: string) {
             </div>
           </div>
           <span :class="['badge', t.state]">
-            {{ stateLabel(t.state) }}<template v-if="t.state === 'running'"> · {{ stageLabel(t.stage) }}</template>
+            {{ stateLabel(t.state) }}<template v-if="t.state === 'running'"> · {{ stageLabel(t.stage) }}<template v-if="isMuxing(t)"> {{ pct(t) }}%</template></template>
           </span>
         </div>
 
@@ -203,8 +227,14 @@ async function act(id: number, cmd: string, state: string) {
         </div>
         <div class="t-sub">
           <span class="t-pct">{{ pct(t) }}%</span>
-          <span v-if="t.total > 0">{{ fmtBytes(t.downloaded) }} / {{ fmtBytes(t.total) }}</span>
-          <span v-if="t.speed_bps > 0">{{ fmtSpeed(t.speed_bps) }}</span>
+          <template v-if="isMuxing(t)">
+            <span>混流中</span>
+            <span class="dim">ffmpeg 正在合成音视频…</span>
+          </template>
+          <template v-else>
+            <span v-if="t.total > 0">{{ fmtBytes(t.downloaded) }} / {{ fmtBytes(t.total) }}</span>
+            <span v-if="t.speed_bps > 0">{{ fmtSpeed(t.speed_bps) }}</span>
+          </template>
           <span v-if="t.added_at" class="dim">提交于 {{ t.added_at }}</span>
           <span v-if="t.error" class="error" :title="t.error">{{ t.error }}</span>
         </div>
@@ -222,7 +252,7 @@ async function act(id: number, cmd: string, state: string) {
           <button v-if="canResume(t.state)" @click="act(t.id, 'dl_resume', t.state)">继续</button>
           <button v-if="canCancel(t.state)" @click="act(t.id, 'dl_cancel', t.state)">取消</button>
           <button v-if="canRetry(t.state)" @click="act(t.id, 'dl_retry', t.state)">重试</button>
-          <button v-if="t.dest && t.dest !== '.'" @click="openDir(t.dest)">打开目录</button>
+          <button v-if="t.dest && t.dest !== '.'" :disabled="opening.has(t.dest)" @click="openDir(t.dest)">打开目录</button>
           <button class="ghost" @click="toggle(t.id)">{{ expanded.has(t.id) ? "收起详情" : "详情" }}</button>
           <button v-if="isTerminal(t.state)" class="ghost danger" @click="act(t.id, 'dl_remove', t.state)">移除记录</button>
         </div>

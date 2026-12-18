@@ -68,6 +68,11 @@ pub struct Progress {
     /// 传输完成不代表任务完成：混流可能还要几十秒，
     /// 这期间进度已是 100%，必须靠阶段文案说明还在干活。
     pub stage: Stage,
+    /// 混流阶段进度（0.0..=1.0）；非混流阶段恒为 0。
+    ///
+    /// 传输进度（downloaded/total）在混流期间停在 100%，不能代表混流干到哪了，
+    /// 所以混流阶段由 `Reporter::report_mux` 单独上报。
+    pub mux_fraction: f32,
 }
 
 impl Progress {
@@ -98,6 +103,15 @@ impl Stage {
             Self::Transfer => "下载中",
             Self::Queued => "排队中",
             Self::Muxing => "混流中",
+        }
+    }
+
+    /// 前后端通信用的稳定标识（展示文案可变，协议值不能跟着变）。
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Transfer => "transfer",
+            Self::Queued => "queued",
+            Self::Muxing => "muxing",
         }
     }
 }
@@ -141,7 +155,7 @@ impl Reporter {
     pub fn report(&self, downloaded: u64, total: u64, speed_bps: f64) {
         if let Ok(mut p) = self.progress.lock() {
             // 保留当前阶段：传输阶段的上报不应把「混流中」冲掉。
-            *p = Progress { downloaded, total, speed_bps, stage: p.stage };
+            *p = Progress { downloaded, total, speed_bps, stage: p.stage, mux_fraction: p.mux_fraction };
         }
         self.notify.notify_waiters();
         if let Some(cb) = &self.on_change {
@@ -153,6 +167,20 @@ impl Reporter {
     pub fn set_stage(&self, stage: Stage) {
         if let Ok(mut p) = self.progress.lock() {
             p.stage = stage;
+            p.speed_bps = 0.0;
+            p.mux_fraction = 0.0;
+        }
+        self.notify.notify_waiters();
+        if let Some(cb) = &self.on_change {
+            cb();
+        }
+    }
+
+    /// 上报混流进度（0.0..=1.0），并确保当前阶段为「混流中」。
+    pub fn report_mux(&self, fraction: f32) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.stage = Stage::Muxing;
+            p.mux_fraction = fraction.clamp(0.0, 1.0);
             p.speed_bps = 0.0;
         }
         self.notify.notify_waiters();
@@ -557,6 +585,7 @@ impl TaskQueue {
             // 不清空已下载字节：临时文件可能还在，引擎会续传；速度清零等新上报。
             p.speed_bps = 0.0;
             p.stage = Stage::Transfer;
+            p.mux_fraction = 0.0;
         }
         if needs_spawn {
             self.spawn_run(h);
@@ -865,5 +894,27 @@ mod tests {
         let snaps = q.snapshot();
         assert_eq!(snaps[1].state, TaskState::Cancelled);
         assert_eq!(ran.load(Ordering::SeqCst), 0, "被取消的排队任务不应执行");
+    }
+
+    /// 混流进度：report_mux 应进入混流阶段并让快照携带 0..=1 的混流进度；
+    /// 切回传输阶段时应清零。
+    #[tokio::test]
+    async fn mux_progress_is_reported_to_snapshot() {
+        let q = TaskQueue::new(1);
+        let id = q.submit(spec("mux"), |r, _c| async move {
+            r.report(100, 100, 0.0);
+            r.set_stage(Stage::Muxing);
+            r.report_mux(0.42);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let s = q.snapshot().remove(0);
+        assert_eq!(s.state, TaskState::Running);
+        assert_eq!(s.progress.stage, Stage::Muxing);
+        assert!((s.progress.mux_fraction - 0.42).abs() < 1e-6, "混流进度应可读");
+        assert_eq!(s.progress.downloaded, 100, "传输字节数不应被混流进度覆盖");
+        assert!(q.wait_idle(Duration::from_secs(5)).await);
+        let _ = id;
     }
 }

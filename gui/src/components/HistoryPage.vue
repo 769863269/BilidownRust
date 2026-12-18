@@ -66,8 +66,31 @@ async function importHistory() {
   finally { busy.value = ""; }
 }
 
+// ---------- 打开目录（幂等：同一路径连点只打开一次） ----------
+
+const OPEN_COOLDOWN_MS = 1500; // 与后端 open_path 的防抖窗口一致
+const opening = ref<Set<string>>(new Set());
+
+function openingKey(r: RecordDto) {
+  return r.path;
+}
+function markOpening(key: string, on: boolean) {
+  const next = new Set(opening.value);
+  if (on) next.add(key); else next.delete(key);
+  opening.value = next;
+}
 async function openRecord(r: RecordDto) {
-  try { await invoke("open_path", { path: r.path }); } catch (e) { notify(String(e)); }
+  const key = openingKey(r);
+  if (opening.value.has(key)) return;
+  markOpening(key, true);
+  try {
+    await invoke("open_path", { path: r.path });
+  } catch (e) {
+    notify(String(e));
+  } finally {
+    // 冷却期结束后才允许再次点击；期间后端也会吞掉重复请求
+    setTimeout(() => markOpening(key, false), OPEN_COOLDOWN_MS);
+  }
 }
 
 defineExpose({ loadHistory });
@@ -101,7 +124,7 @@ defineExpose({ loadHistory });
           <p class="sub dim">{{ r.upname }} · {{ r.down_date }} · {{ r.bv }}</p>
           <p class="sub dim path" :title="r.path">{{ r.path }}</p>
         </div>
-        <button @click="openRecord(r)">打开目录</button>
+        <button :disabled="opening.has(openingKey(r))" @click="openRecord(r)">打开目录</button>
       </li>
     </ul>
   </section>
