@@ -1,9 +1,12 @@
 # BilidownRust 发布打包脚本
-# 用法: pwsh -File tools\package.ps1 [-OutputDir release]
+# 用法: pwsh -File tools\package.ps1 [-OutputDir release] [-NoFFmpeg]
 # 产出: release\BilidownRust-v<版本>-windows-x64\  （bili-cli.exe + ffmpeg.exe + README）
+#   -NoFFmpeg: 生成精简包（不附带 ffmpeg.exe，包名带 -lite 后缀，约省 220MB）；
+#              用户可自行放置 ffmpeg.exe 到程序目录或安装后在 PATH 中探测。
 param(
     [string]$OutputDir = "release",
-    [string]$Profile = "release"
+    [string]$Profile = "release",
+    [switch]$NoFFmpeg
 )
 $ErrorActionPreference = "Continue"
 # $PSScriptRoot 在 Invoke-Expression 场景为空；脚本固定位于 <root>\tools\，
@@ -32,6 +35,7 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
 
 # 3. 组装发布目录
 $pkgName = "BilidownRust-v$version-windows-x64"
+if ($NoFFmpeg) { $pkgName = "$pkgName-lite" }
 $pkgDir = Join-Path $OutputDir $pkgName
 if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }
 New-Item -ItemType Directory -Path $pkgDir | Out-Null
@@ -63,9 +67,11 @@ foreach ($cand in @(
 )) {
     if ($cand -and (Test-Path $cand)) { $ffmpegSrc = $cand; break }
 }
-if ($ffmpegSrc) {
+if (-not $NoFFmpeg -and $ffmpegSrc) {
     Copy-Item $ffmpegSrc (Join-Path $pkgDir "ffmpeg.exe")
     Write-Host "自带 ffmpeg: $ffmpegSrc ($([math]::Round((Get-Item $ffmpegSrc).Length/1MB,1)) MB)"
+} elseif ($NoFFmpeg) {
+    Write-Host "精简包（-NoFFmpeg）：不附带 ffmpeg.exe；混流/转 MP3 需用户自行准备 ffmpeg"
 } else {
     Write-Warning "未找到 ffmpeg.exe——发布包将不含混流工具，用户需 winget install Gyan.FFmpeg 或手动放置"
 }

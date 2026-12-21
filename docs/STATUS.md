@@ -74,20 +74,25 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   设置页同步暴露 `prefer_audio_qn`（默认 0）。测试文件、历史与任务记录已清理。
 - 完整性自检（2026-12-21）：GUI 启动时检测进程完整性级别，低于 Medium 时自动 `icacls /setintegritylevel Medium`
   并记录日志，避免再次出现低完整性导致「打开目录」无反应。
+- 体验补全（2026-12-21）：任务页顶部汇总条新增「总速度」（所有运行中任务合计）与「剩余时间」，
+  任务完成/失败时自动弹出提示条（不重复提示）；顶栏新增浅色/深色主题切换（localStorage 持久化，
+  已真机点击验证切换按钮与设置页「恢复默认」渲染）；下载页输入框支持直接拖入链接文字；
+  设置页「恢复默认」可把除登录态外的设置恢复默认（`reset_settings` 命令）；打包脚本支持 `-NoFFmpeg` 精简包；
+  新增 `.github/workflows/ci.yml`（Windows：前端 vitest + vue-tsc/vite build + `cargo test --workspace` + release 构建）。
 
 ## ⚠️ 已知问题 / 待办
 
 1. 视频画质上限依赖 cookie：未登录只能 480P/360P；大会员视频画质（4K/HDR/杜比视界/8K）已接线但缺大会员账号真机验证。
    音质选择已实现（`prefer_audio_qn` 设置 + 卡片音质下拉；自动取最高 / 指定档位 / 不存在时回退）。
 2. 合集/分P 大列表：前端已按 50 项分页 + 有限并发提交（一次解析仍返回全部条目，后端分页接口已用 30/页 拉取）。
-3. ffmpeg 220MB 随包：体积大。可选：按需获取 / 静态裁剪 / 精简包。
+3. ffmpeg 220MB 随包：体积大。已提供 `tools\package.ps1 -NoFFmpeg` 精简包（不含 ffmpeg，用户自行放置/安装）；静态裁剪未做。
 4. ~~GUI 错误提示裸文本~~ 已处理（2026-12-18）：失败/异常经 `user_error::classify` 转分类文案 + 原始详情，全量落盘日志（设置 → 日志）。
 5. ~~更新检查占位~~ 已处理（2026-12-18）：更新检查已接入真实仓库 Releases 并暴露到 GUI 设置页与启动静默提示；仓库尚无 Release，后续发布 Release 后即可生效（不做自动覆盖安装）。
 6. ~~并发语义：全局同时下载任务数尚未在设置暴露~~ 已处理（2026-12-18）：`queue_concurrency`（1–8，
    保存后即时生效）、全局下载总限速 `speed_limit_kib`（KiB/s，所有任务与分片共用，0=不限）、
    `proxy`（HTTP/SOCKS，留空=直连）已加入设置页并暴露 CLI `setting`；`concurrency` 仍是单任务分片并发数。
 7. GUI 无逐任务重命名、独立封面/弹幕单独任务（需走 CLI 或下载附加开关）。
-8. 多语言/深色模式未实现；CI、签名与安装包未做。
+8. 深色模式已实现（顶栏切换）；多语言、托盘、快捷键、逐任务重命名未实现；CI 配置文件已加（签名、NSIS 安装包、崩溃上报未做）。
 
 ## 🏗 工程备注
 
@@ -101,5 +106,5 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   `http://localhost:1420`），并在 `gui/` 下 `pnpm run dev`
 - 打包：`tools\package.ps1`（需先杀 bilidown-gui 进程；脚本带 BOM）
 - 手动复制 exe 部署需 `icacls <exe> /setintegritylevel Medium`（否则 explorer 打不开）
-- 测试：`cargo test --workspace`（177 个）
+- 测试：`cargo test --workspace`（177 个）；前端 `cd gui && pnpm test`（vitest 20 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移）
 - git 陷阱：`src-tauri/gen/`、`*.recovered`、`debug.log`、截图与 release 产物均不入库

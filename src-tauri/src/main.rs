@@ -575,6 +575,22 @@ fn set_setting(
     Ok(())
 }
 
+/// 恢复默认设置：保留登录态（cookie/mid/login_at），其余全部回到 Config::default()，
+/// 并即时应用网络/限速/队列并发相关设置。
+#[tauri::command]
+fn reset_settings(state: tauri::State<'_, Arc<DownloadManager>>) -> Result<(), String> {
+    let (cfg, path) = Config::load_robust().map_err(|e| fail("恢复默认设置", e))?;
+    let mut def = Config::default();
+    def.cookie = cfg.cookie;
+    def.mid = cfg.mid;
+    def.login_at = cfg.login_at;
+    def.save_to(&path).map_err(|e| fail("恢复默认设置", e))?;
+    bili_core::net::set_proxy(&def.proxy);
+    downloader::set_global_speed_limit(def.speed_limit_kib.saturating_mul(1024));
+    state.set_queue_concurrency(def.queue_concurrency);
+    Ok(())
+}
+
 // ---------- 历史 ----------
 
 #[derive(Debug, Serialize)]
@@ -1039,6 +1055,7 @@ fn main() {
             logout,
             get_settings,
             set_setting,
+            reset_settings,
             history_list,
             history_export,
             history_import,

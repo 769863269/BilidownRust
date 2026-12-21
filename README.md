@@ -192,16 +192,17 @@ bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-
 
 发布包里的 `bilidown-gui.exe`（Tauri 2 + WebView2 + Vue 3）就是桌面界面，解压即用：
 
-- **下载**页：粘贴 BV / av / 链接 → 解析 → 勾选条目（合集、分P、单视频；列表每页 50 项，批量提交限并发）→
+- **下载**页：粘贴 BV / av / 链接（支持把链接文字直接拖入输入框）→ 解析 → 勾选条目（合集、分P、单视频；列表每页 50 项，批量提交限并发）→
   选择画质/编码/音质（自动最高或指定 64K/132K/192K/杜比/Hi-Res 档位）→ 设置本次保存位置 → 提交到任务队列。
-- **任务**页：实时进度（下载分片与混流阶段进度、速度/已下载/总量/提交时间）、状态筛选、单条与
+- **任务**页：实时进度（下载分片与混流阶段进度、速度/已下载/总量/提交时间）、顶部汇总条（活动/暂停/失败/已完成计数、
+  所有运行中任务合计总速度与剩余时间）、任务完成或失败时自动弹出提示、状态筛选、单条与
   **多选批量**暂停/继续/取消/重试/移除记录、展开详情（任务 ID、BV、CID、类型、输出路径）、
   打开输出目录（幂等，连点只开一个窗口）。失败信息经分类后显示在任务卡片上（附原始详情），
   完整错误链写入运行日志。布局设计说明见 [docs/tasks-list-design.md](docs/tasks-list-design.md)。
 - **账号**页：B 站扫码登录、Cookie 粘贴登录（备用）、登录态查看、退出。
 - **设置**页：保存位置、画质/编码/音质偏好、单任务分片并发数、全局同时任务数与全局限速（「网络与并发」组：
   `queue_concurrency` 1–8、`speed_limit_kib` KiB/s 0=不限、`proxy` 代理地址）、文件命名模板、附加内容开关、ffmpeg 路径；
-  支持按项保存与「保存全部修改」；底部「日志」卡片显示日志目录（默认 `配置目录/logs`，
+   支持按项保存与「保存全部修改」，以及「恢复默认」（保留登录状态，其余设置回到默认值）；底部「日志」卡片显示日志目录（默认 `配置目录/logs`，
   2MiB 轮转），可一键打开，排障时附上 `bilidown-gui.log` 即可；「更新检查」卡片显示当前版本，
   可手动检查 GitHub Releases 是否有新版本并在发现新版本时打开 Release 下载页（启动时也会静默
   检查一次，同一版本只提示一次；绿色版由用户手动下载解压覆盖，不自动替换程序文件）。
@@ -211,6 +212,7 @@ bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-
 
 GUI 与 CLI 共用同一份 `config.json` / `history.jsonl`，位置规则与下文一致。
 前端源码在 `gui/`，Tauri 后端（Rust 命令）在 `src-tauri/`。
+顶栏右侧可切换浅色/深色主题（浏览器 localStorage 持久化）。
 前端改动后需先在 `gui/` 下执行 `pnpm build`（Tauri 以 `gui/dist` 为资源目录），
 再 `cargo build --release -p bilidown-gui`。
 
@@ -264,6 +266,9 @@ ffmpeg）。GUI 可在「设置 → 命名与附加文件」调整这些开关�
 
 ```bash
 cargo build --workspace
+cargo test --workspace        # Rust 177 项测试
+cd gui && pnpm test           # 前端 vitest 20 项测试（shared 工具/状态文案/提示条/快照迁移）
+cd gui && pnpm build          # vue-tsc + vite
 cargo test -p bili-core
 cargo test -p downloader     # 分片/断点续传/混流模块单测
 cargo test -p bili-content   # 封面/弹幕/字幕/NFO 单测
@@ -274,6 +279,7 @@ cargo test -p bili-task      # 任务队列并发/暂停/重试单测
 
 ```powershell
 tools\package.ps1    # 产出 release\BilidownRust-v<版本>-windows-x64\ + .zip
+tools\package.ps1 -NoFFmpeg   # 精简包（不含 ffmpeg，包名带 -lite 后缀，约省 220MB）
 ```
 
 脚本自动完成：release 编译 → 组装目录（`bili-cli.exe` + 自带 `ffmpeg.exe` + README）

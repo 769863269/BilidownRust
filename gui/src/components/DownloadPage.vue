@@ -91,6 +91,20 @@ function goPage(card: ParsedCard, page: number) {
   itemPages.value = { ...itemPages.value, [card.key]: Math.min(Math.max(1, page), pageCount(card)) };
 }
 
+/** 支持把链接文本（含 b23.tv / BV / av）直接拖进输入框；多行保留。 */
+function onDropLinks(ev: DragEvent) {
+  const dt = ev.dataTransfer;
+  if (!dt) return;
+  const text = (dt.getData("text/uri-list") || dt.getData("text/plain") || "").trim();
+  if (!text) return;
+  // uri-list 可能带 # 注释行，过滤掉
+  const links = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith("#"));
+  if (!links.length) return;
+  const cur = bvInput.value.trim();
+  bvInput.value = cur ? `${cur}\n${links.join("\n")}` : links.join("\n");
+  notify(`已从拖拽添加 ${links.length} 条链接`, true);
+}
+
 async function parse() {
   const links = splitInputs(bvInput.value);
   if (links.length === 0) return;
@@ -213,12 +227,14 @@ async function submitDownloads() {
         placeholder="粘贴 BV 号、av 号或任意 B 站链接（支持 b23.tv 短链；多行/空格分隔可一次解析多条）"
         @keydown.ctrl.enter.prevent="parse"
         @keydown.meta.enter.prevent="parse"
+        @dragover.prevent
+        @drop.prevent="onDropLinks"
       />
       <button class="primary" :disabled="parsing || !bvInput.trim()" @click="parse">
         {{ parsing ? "解析中…" : "解析" }}
       </button>
     </div>
-    <p class="sub dim">Ctrl+Enter 快速解析</p>
+    <p class="sub dim">Ctrl+Enter 快速解析 · 支持把链接文字直接拖入输入框</p>
     <ul v-if="parseErrs.length" class="error">
       <li v-for="(e, i) in parseErrs" :key="i">{{ e }}</li>
     </ul>

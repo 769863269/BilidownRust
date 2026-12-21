@@ -4,7 +4,7 @@
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { TaskDto } from "../types";
-import { canCancel, canPause, canRetry, canResume, fmtBytes, fmtSpeed, notify, stageLabel, stateLabel, taskAct, tasks } from "../shared";
+import { canCancel, canPause, canRetry, canResume, fmtBytes, fmtDur, fmtSpeed, notify, stageLabel, stateLabel, taskAct, tasks } from "../shared";
 
 const expanded = ref<Set<number>>(new Set());
 const filter = ref<string>("all");
@@ -27,6 +27,22 @@ const shown = computed(() => {
   const f = FILTERS.find(x => x.key === filter.value);
   if (!f || !f.states) return tasks.value;
   return tasks.value.filter(t => f.states!.includes(t.state));
+});
+
+/** 全部运行中任务的合计速度与剩余时间；混流阶段不参与字节 ETA。 */
+const totals = computed(() => {
+  let speed = 0, remain = 0, muxing = 0;
+  for (const t of tasks.value) {
+    if (t.state !== "running") continue;
+    if (isMuxing(t)) { muxing++; continue; }
+    speed += t.speed_bps || 0;
+    if (t.total > 0) remain += Math.max(0, t.total - t.downloaded);
+  }
+  return { speed, remain, muxing };
+});
+const eta = computed(() => {
+  const { speed, remain } = totals.value;
+  return speed > 0 && remain > 0 ? fmtDur(remain / speed) : "";
 });
 
 const QN_LABEL: Record<number, string> = {
@@ -164,6 +180,8 @@ async function act(id: number, cmd: string, state: string) {
       <div class="ts-item"><b>{{ counts.paused }}</b><span>已暂停</span></div>
       <div class="ts-item"><b>{{ counts.failed + counts.cancelled }}</b><span>失败/取消</span></div>
       <div class="ts-item"><b>{{ counts.done }}</b><span>已完成</span></div>
+      <div v-if="totals.speed > 0" class="ts-item"><b>{{ fmtSpeed(totals.speed) }}</b><span>总速度</span></div>
+      <div v-if="eta" class="ts-item"><b>{{ eta }}</b><span>剩余时间</span></div>
       <div class="ts-filters">
         <button
           v-for="f in FILTERS"

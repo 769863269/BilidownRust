@@ -175,6 +175,23 @@ async function saveKeys(keys: string[]) {
 function saveSetting(key: string) { saveKeys([key]); }
 function saveAllDirty() { saveKeys(dirtyKeys.value); }
 
+/* 恢复默认：后端保留登录态，其余配置回到默认值；立即重载界面。 */
+const resetting = ref(false);
+async function resetDefaults() {
+  if (resetting.value) return;
+  if (!confirm("将除登录状态外的所有设置恢复为默认值（保存位置也会重置为 exe 旁 Downloads）。继续？")) return;
+  resetting.value = true;
+  try {
+    await invoke("reset_settings");
+    await loadSettings();
+    notify("已恢复默认设置（登录状态保留）", true);
+  } catch (e) {
+    notify(`恢复默认设置失败：${String(e)}`);
+  } finally {
+    resetting.value = false;
+  }
+}
+
 async function pickDirectory(key: string) {
   try {
     const selected = await open({ directory: true, multiple: false, title: "选择保存位置" });
@@ -211,9 +228,12 @@ defineExpose({ loadSettings });
           <h2>设置</h2>
           <p class="sub dim">配置文件：{{ settings.config_path }}</p>
         </div>
-        <button class="primary" :disabled="dirtyKeys.length === 0 || saving" @click="saveAllDirty">
-          {{ saving ? "保存中…" : `保存全部修改（${dirtyKeys.length}）` }}
-        </button>
+        <div class="settings-actions">
+          <button class="ghost" :disabled="saving || resetting" @click="resetDefaults">恢复默认</button>
+          <button class="primary" :disabled="dirtyKeys.length === 0 || saving" @click="saveAllDirty">
+            {{ saving ? "保存中…" : `保存全部修改（${dirtyKeys.length}）` }}
+          </button>
+        </div>
       </div>
 
       <div v-for="group in GROUPS" :key="group.title" class="card setting-group">

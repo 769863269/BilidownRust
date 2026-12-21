@@ -54,11 +54,25 @@ export function canRetry(s: string) { return s === "failed" || s === "cancelled"
 
 export const tasks = ref<TaskDto[]>([]);
 
+/** 任务状态迁移提示（完成 / 失败）。导出以便单测。 */
+const lastStates = new Map<number, string>();
+export function handleSnapshot(list: TaskDto[]) {
+  for (const t of list) {
+    const prev = lastStates.get(t.id);
+    if (prev && prev !== t.state && prev !== "done" && prev !== "failed") {
+      if (t.state === "done") notify(`下载完成：${t.title}`, true);
+      else if (t.state === "failed") notify(`下载失败：${t.title}${t.error ? ` — ${t.error}` : ""}`);
+    }
+    lastStates.set(t.id, t.state);
+  }
+  tasks.value = list;
+}
+
 /** 建立任务推送监听并拉取初始快照。App 挂载时调用一次。 */
 export async function setupTasks() {
   const { listen } = await import("@tauri-apps/api/event");
-  await listen<TaskDto[]>("dl-snap", ev => { tasks.value = ev.payload; });
-  tasks.value = await invoke<TaskDto[]>("dl_list");
+  await listen<TaskDto[]>("dl-snap", ev => { handleSnapshot(ev.payload); });
+  handleSnapshot(await invoke<TaskDto[]>("dl_list"));
 }
 
 /** 任务操作（暂停/继续/取消/重试），返回是否生效。 */

@@ -15,6 +15,14 @@ import type { TaskDto, UpdateInfo } from "./types";
 import type { TabKey } from "./types";
 
 const tab = ref<TabKey>("download");
+// 主题：浅色 / 深色，保存在 localStorage，随界面生效。
+const theme = ref<"light" | "dark">(localStorage.getItem("theme") === "dark" ? "dark" : "light");
+function applyTheme() {
+  document.body.dataset.theme = theme.value;
+  localStorage.setItem("theme", theme.value);
+}
+function toggleTheme() { theme.value = theme.value === "dark" ? "light" : "dark"; }
+watch(theme, applyTheme);
 const downloadPage = ref<InstanceType<typeof DownloadPage> | null>(null);
 const loginPage = ref<InstanceType<typeof LoginPage> | null>(null);
 const settingsPage = ref<InstanceType<typeof SettingsPage> | null>(null);
@@ -30,6 +38,7 @@ function switchTab(t: TabKey) {
 }
 
 onMounted(async () => {
+  applyTheme();
   try { await setupTasks(); } catch (e) { notify(String(e)); }
   // 初始化完成后再让后端显示窗口（后端创建窗口时是隐藏的，避免 WebView2 加载期间的白屏）
   try { await invoke("ui_ready"); } catch { /* 忽略 */ }
@@ -66,6 +75,9 @@ watch(tab, t => {
         <button :class="{ active: tab === 'history' }" @click="switchTab('history')">已下载</button>
         <button :class="{ active: tab === 'tools' }" @click="switchTab('tools')">工具</button>
       </nav>
+      <button class="ghost small theme-btn" :title="theme === 'dark' ? '切换为浅色' : '切换为深色'" @click="toggleTheme">
+        {{ theme === "dark" ? "☀ 浅色" : "🌙 深色" }}
+      </button>
     </header>
 
     <div v-if="notice" :class="['notice', noticeOk ? 'ok' : 'err']">{{ notice }}</div>
@@ -317,4 +329,36 @@ button.ghost.danger { color: #c0392b; border-color: #f5b7b1; }
   padding: 8px 12px; margin: 8px 0 0; max-height: 160px; overflow-y: auto;
   font-size: 0.82rem; color: #555; font-family: inherit;
 }
+
+/* ===== 深色主题（body[data-theme="dark"]） ===== */
+body[data-theme="dark"] { background: #16181f; color: #dfe3ec; }
+body[data-theme="dark"] .topbar { background: #1e212a; border-bottom-color: #2e323e; }
+body[data-theme="dark"] .tabs button { color: #9aa1b1; }
+body[data-theme="dark"] .tabs button:hover { background: #262a34; color: #fff; }
+body[data-theme="dark"] .tabs button.active { background: #3b2530; color: #fb7299; }
+body[data-theme="dark"] .card,
+body[data-theme="dark"] .tasks li,
+body[data-theme="dark"] .records li { background: #1e212a; border-color: #2e323e; }
+body[data-theme="dark"] input,
+body[data-theme="dark"] select { background: #262a34; border-color: #3a3f4d; color: #dfe3ec; }
+body[data-theme="dark"] button { background: #2f3442; color: #dfe3ec; }
+body[data-theme="dark"] button.ghost { color: #aab1c2; border-color: #3a3f4d; }
+body[data-theme="dark"] button.ghost:hover { background: #2c3140; color: #fff; }
+body[data-theme="dark"] .notice.ok { background: #143326; color: #7fe0a5; border-color: #1f5a3f; }
+body[data-theme="dark"] .notice.err { background: #3a1d1d; color: #f5b7b1; border-color: #6b2b2b; }
+body[data-theme="dark"] .items li,
+body[data-theme="dark"] .setting-row { border-color: #262a34; }
+body[data-theme="dark"] .items label:hover { background: #232733; }
+body[data-theme="dark"] .t-detail { background: #181b23; border-color: #2a2e3a; }
+body[data-theme="dark"] .tag,
+body[data-theme="dark"] .badge { background: #2b3040; color: #c3c9d6; }
+body[data-theme="dark"] .tag.kind { background: #3b2530; color: #f298b8; }
+body[data-theme="dark"] .bar { background: #2a2e3a; }
+body[data-theme="dark"] .dim { color: #8a91a2; }
+body[data-theme="dark"] .sub,
+body[data-theme="dark"] .opts label { color: #aab1c2; }
+body[data-theme="dark"] .update-card .update-notes { background: #181b23; border-color: #2a2e3a; color: #c3c9d6; }
+body[data-theme="dark"] .t-detail code,
+body[data-theme="dark"] .t-pct,
+body[data-theme="dark"] .setting-name { color: #dfe3ec; }
 </style>
