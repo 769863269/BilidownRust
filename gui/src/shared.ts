@@ -49,6 +49,88 @@ export function canPause(s: string) { return s === "running" || s === "queued"; 
 export function canResume(s: string) { return s === "paused"; }
 export function canCancel(s: string) { return s === "running" || s === "queued" || s === "paused"; }
 export function canRetry(s: string) { return s === "failed" || s === "cancelled"; }
+/** 传输已完成、ffmpeg 正在混流（主进度条这时应体现混流进度而不是 100% 字节进度）。 */
+export function isMuxing(t: TaskDto) {
+  return t.state === "running" && t.stage === "muxing";
+}
+
+// ---------- 任务分组（合集 / 分P 任务合并成一张堆叠卡片） ----------
+
+export interface TaskGroup {
+  /** 展示用唯一键：分组任务为 `g:<group_id>`，单视频为 `t:<id>` */
+  key: string;
+  /** 合集/分P 分组标识；单视频任务为 null（独立卡片） */
+  groupId: string | null;
+  title: string;
+  kind: string;
+  cover_url: string;
+  tasks: TaskDto[];
+  total: number;
+  downloaded: number;
+  speed_bps: number;
+  fraction: number;
+  mux_fraction: number;
+  /** 运行中且处于混流阶段的任务数 */
+  muxing: number;
+  counts: Record<string, number>;
+  /** 复合状态：按 失败 > 下载中 > 排队 > 暂停 > 取消 > 完成 取第一个存在的 */
+  state: string;
+  /** transfer / muxing / queued */
+  stage: string;
+}
+
+const GROUP_STATE_ORDER = ["failed", "running", "queued", "paused", "cancelled", "done"];
+
+/** 把任务列表按 group_id 聚合为展示分组；没有 group_id 的任务各自成组。导出以便单测。 */
+export function groupTasks(list: TaskDto[]): TaskGroup[] {
+  const map = new Map<string, TaskDto[]>();
+  for (const t of list) {
+    const key = t.group_id ? `g:${t.group_id}` : `t:${t.id}`;
+    const arr = map.get(key);
+    if (arr) arr.push(t); else map.set(key, [t]);
+  }
+  const out: TaskGroup[] = [];
+  for (const [key, raw] of map) {
+    const tasks = [...raw].sort((a, b) => a.id - b.id);
+    const first = tasks[0];
+    const counts: Record<string, number> = { queued: 0, running: 0, paused: 0, failed: 0, cancelled: 0, done: 0 };
+    let total = 0, downloaded = 0, speed = 0, muxing = 0, muxSum = 0, runningTransfer = false;
+    for (const t of tasks) {
+      counts[t.state] = (counts[t.state] ?? 0) + 1;
+      total += Math.max(0, t.total || 0);
+      downloaded += Math.max(0, t.downloaded || 0);
+      if (isMuxing(t)) {
+        muxing += 1;
+        muxSum += Math.min(1, Math.max(0, t.mux_fraction || 0));
+      } else if (t.state === "running") {
+        runningTransfer = true;
+        speed += t.speed_bps || 0;
+      }
+    }
+    const state = GROUP_STATE_ORDER.find(s => (counts[s] ?? 0) > 0) ?? first.state;
+    const fraction = total > 0
+      ? Math.min(1, downloaded / total)
+      : (tasks.length ? (counts.done ?? 0) / tasks.length : 0);
+    out.push({
+      key,
+      groupId: first.group_id ?? null,
+      title: (first.group_title && first.group_title.trim()) || first.title || "",
+      kind: first.group_kind || "",
+      cover_url: first.cover_url || "",
+      tasks,
+      total,
+      downloaded,
+      speed_bps: speed,
+      fraction,
+      mux_fraction: muxing > 0 ? muxSum / muxing : 0,
+      muxing,
+      counts,
+      state,
+      stage: runningTransfer ? "transfer" : muxing > 0 ? "muxing" : state === "queued" ? "queued" : "transfer",
+    });
+  }
+  return out;
+}
 
 // ---------- 任务列表（全局单例：顶栏红点 + 任务页共用） ----------
 

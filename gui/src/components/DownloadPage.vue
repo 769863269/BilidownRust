@@ -3,7 +3,7 @@
 
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { ParseResult } from "../types";
+import type { ParseResult, PlanDto, PlanPageDto } from "../types";
 import { fmtDur, fmtTime, notify } from "../shared";
 
 const emit = defineEmits<{ submitted: []; openSettings: [] }>();
@@ -14,6 +14,10 @@ interface ParsedCard {
   source: string;
   info: ParseResult;
   checked: Set<number>;
+  /** 已从后端取到的页（页码 → 条目），按需懒加载 */
+  pageItems: Record<number, PlanDto[]>;
+  /** 正在加载的页（用于显示"加载中…"） */
+  loadingPages: Record<number, boolean>;
   preferQn: number;
   preferCodec: string;
   preferAudioQn: number;
@@ -21,7 +25,7 @@ interface ParsedCard {
 
 /** 一次最多解析的链接条数，避免误粘贴一大段文本时长时间打接口 */
 const MAX_LINKS = 20;
-/** 合集列表每页条数：大合集（几百集）只渲染当前页，避免一次性铺满 DOM */
+/** 默认每页条数（后端 parse_page 返回的 page_size 优先） */
 const ITEMS_PAGE_SIZE = 50;
 /** 一次批量提交的并发上限：几百个 invoke 一起发会卡住 WebView 消息队列 */
 const SUBMIT_BATCH = 6;
@@ -34,6 +38,8 @@ const submitTotal = ref(0);
 
 /** 每张卡片当前的选集页码（1 开始），默认第 1 页 */
 const itemPages = ref<Record<number, number>>({});
+/** 进行中的分页请求（parse_id:page → Promise），避免同一页重复请求 */
+const pageLoads = new Map<string, Promise<void>>();
 const parseErrs = ref<string[]>([]);
 const cards = ref<ParsedCard[]>([]);
 const outputDir = ref<string>("");
@@ -59,15 +65,22 @@ function splitInputs(raw: string): string[] {
   return out;
 }
 
+function pageSize(card: ParsedCard) {
+  return card.info.page_size || ITEMS_PAGE_SIZE;
+}
+function cardTotal(card: ParsedCard) {
+  return card.info.total_items || 0;
+}
 function cardAllChecked(card: ParsedCard) {
-  return card.info.items.length > 0 && card.info.items.every(it => card.checked.has(it.index));
+  const total = cardTotal(card);
+  return total > 0 && card.checked.size >= total;
 }
 function cardCheckedCount(card: ParsedCard) {
   return card.checked.size;
 }
 function toggleAll(card: ParsedCard) {
   if (cardAllChecked(card)) card.checked.clear();
-  else for (const it of card.info.items) card.checked.add(it.index);
+  else for (let i = 1; i <= cardTotal(card); i++) card.checked.add(i);
 }
 function toggleItem(card: ParsedCard, index: number) {
   if (card.checked.has(index)) card.checked.delete(index);
@@ -78,17 +91,48 @@ const totalSelected = computed(() =>
 );
 
 function pageCount(card: ParsedCard) {
-  return Math.max(1, Math.ceil(card.info.items.length / ITEMS_PAGE_SIZE));
+  return Math.max(1, Math.ceil(cardTotal(card) / pageSize(card)));
 }
 function currentPage(card: ParsedCard) {
   return Math.min(itemPages.value[card.key] ?? 1, pageCount(card));
 }
 function pagedItems(card: ParsedCard) {
   const p = currentPage(card);
-  return card.info.items.slice((p - 1) * ITEMS_PAGE_SIZE, p * ITEMS_PAGE_SIZE);
+  return card.pageItems[p] ?? [];
 }
-function goPage(card: ParsedCard, page: number) {
-  itemPages.value = { ...itemPages.value, [card.key]: Math.min(Math.max(1, page), pageCount(card)) };
+function isPageLoading(card: ParsedCard) {
+  return !!card.loadingPages[currentPage(card)];
+}
+
+/** 确保某一页条目已加载（懒加载 + 去重）；失败时提示并保持空列表。 */
+async function ensurePage(card: ParsedCard, page: number): Promise<void> {
+  const p = Math.min(Math.max(1, page), pageCount(card));
+  if (card.pageItems[p]) return;
+  const key = `${card.info.parse_id}:${p}`;
+  let pending = pageLoads.get(key);
+  if (!pending) {
+    card.loadingPages = { ...card.loadingPages, [p]: true };
+    pending = invoke<PlanPageDto>("parse_page", { parseId: card.info.parse_id, page: p })
+      .then(res => {
+        card.pageItems = { ...card.pageItems, [res.page]: res.items };
+        if (res.total_items !== card.info.total_items) card.info.total_items = res.total_items;
+      })
+      .catch(e => { notify(`加载第 ${p} 页失败：${e}`); })
+      .finally(() => {
+        pageLoads.delete(key);
+        const next = { ...card.loadingPages };
+        delete next[p];
+        card.loadingPages = next;
+      });
+    pageLoads.set(key, pending);
+  }
+  await pending;
+}
+
+async function goPage(card: ParsedCard, page: number) {
+  const p = Math.min(Math.max(1, page), pageCount(card));
+  itemPages.value = { ...itemPages.value, [card.key]: p };
+  await ensurePage(card, p);
 }
 
 /** 支持把链接文本（含 b23.tv / BV / av）直接拖进输入框；多行保留。 */
@@ -124,7 +168,10 @@ async function parse() {
           key: nextKey++,
           source: link,
           info,
-          checked: new Set(info.items.map(it => it.index)),
+          // 默认全选（按总条目数构造序号；未加载的页在提交时按需取）
+          checked: new Set(Array.from({ length: info.total_items }, (_, i) => i + 1)),
+          pageItems: { [info.page]: info.items },
+          loadingPages: {},
           // 默认画质：选不高于当前最优的高清档（有登录时通常是实际最优）
           preferQn: info.qualities[0]?.qn ?? 0,
           preferCodec: "",
@@ -152,12 +199,24 @@ function kindOf(label: string) {
 
 async function submitDownloads() {
   if (submitting.value) return;
-  // 收集所有卡片里勾选的条目
-  const jobs: { card: ParsedCard; it: ParseResult["items"][number] }[] = [];
+  // 收集所有卡片里勾选的条目：只加载包含勾选项的页
+  const jobs: { card: ParsedCard; it: PlanDto }[] = [];
+  let expected = 0;
   for (const card of cards.value) {
-    for (const it of card.info.items) {
-      if (card.checked.has(it.index)) jobs.push({ card, it });
+    if (!card.checked.size) continue;
+    expected += card.checked.size;
+    const size = pageSize(card);
+    const pages = new Set<number>();
+    for (const idx of card.checked) pages.add(Math.floor((idx - 1) / size) + 1);
+    for (const p of pages) await ensurePage(card, p);
+    for (const idx of card.checked) {
+      const p = Math.floor((idx - 1) / size) + 1;
+      const it = (card.pageItems[p] ?? []).find(x => x.index === idx);
+      if (it) jobs.push({ card, it });
     }
+  }
+  if (expected > jobs.length) {
+    notify(`有 ${expected - jobs.length} 项条目数据未加载成功，已跳过`);
   }
   if (jobs.length === 0) return;
   submitting.value = true;
@@ -188,6 +247,9 @@ async function submitDownloads() {
           preferQn: card.preferQn,
           preferCodec: card.preferCodec,
           preferAudioQn: card.preferAudioQn,
+          groupId: card.info.group_id,
+          groupTitle: card.info.group_title,
+          groupKind: card.info.group_kind,
           });
         } catch (e) {
           failures.push({ title: it.title, reason: String(e) });
@@ -294,7 +356,7 @@ async function submitDownloads() {
           <input type="checkbox" :checked="cardAllChecked(card)" @change="toggleAll(card)" /> 全选
         </label>
         <span class="spacer" />
-        <span class="count">已选 {{ cardCheckedCount(card) }} / {{ card.info.items.length }} 项</span>
+        <span class="count">已选 {{ cardCheckedCount(card) }} / {{ card.info.total_items }} 项</span>
         <button
           v-if="cards.length === 1"
           class="primary"
@@ -306,6 +368,7 @@ async function submitDownloads() {
       </div>
 
       <ul class="items">
+        <li v-if="isPageLoading(card) && pagedItems(card).length === 0" class="dim loading-row">加载中…</li>
         <li v-for="it in pagedItems(card)" :key="it.index">
           <label>
             <input
@@ -322,7 +385,7 @@ async function submitDownloads() {
       <div v-if="pageCount(card) > 1" class="row pager">
         <button class="ghost small" :disabled="currentPage(card) <= 1" @click="goPage(card, currentPage(card) - 1)">上一页</button>
         <span class="sub dim">
-          第 {{ currentPage(card) }} / {{ pageCount(card) }} 页（每页 {{ ITEMS_PAGE_SIZE }} 项，共 {{ card.info.items.length }} 项）
+          第 {{ currentPage(card) }} / {{ pageCount(card) }} 页（每页 {{ pageSize(card) }} 项，共 {{ card.info.total_items }} 项）
         </span>
         <button class="ghost small" :disabled="currentPage(card) >= pageCount(card)" @click="goPage(card, currentPage(card) + 1)">下一页</button>
         <span class="spacer" />

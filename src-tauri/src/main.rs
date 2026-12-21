@@ -44,10 +44,80 @@ fn fail_display(context: &str, e: impl std::fmt::Display) -> String {
 
 // ---------- 解析 ----------
 
+/// 解析结果每页条目数：大分P/大合集按页展示，也按页向后端取数据。
+pub const PLAN_PAGE_SIZE: usize = 50;
+/// 解析计划缓存有效期与最大条目数（只在用户查看/提交期间需要）。
+const PLAN_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const PLAN_CACHE_MAX: usize = 32;
+
+#[derive(Clone)]
+struct CachedPlan {
+    created: Instant,
+    items: Vec<PlanDto>,
+}
+
+/// 解析计划缓存：`parse_video` 只返回第 1 页 + `parse_id`，
+/// 翻页/提交时用 `parse_page` 按页取，不再一次性把几百几千条 JSON 推给前端。
+#[derive(Default)]
+pub struct ParseCache {
+    inner: Mutex<std::collections::HashMap<String, CachedPlan>>,
+    seq: std::sync::atomic::AtomicU64,
+}
+
+impl ParseCache {
+    fn insert(&self, items: Vec<PlanDto>) -> String {
+        let now = Instant::now();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "{:x}-{:x}",
+            nanos,
+            self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut map = self.inner.lock().unwrap();
+        map.retain(|_, v| v.created.elapsed() < PLAN_CACHE_TTL);
+        while map.len() >= PLAN_CACHE_MAX {
+            let oldest = map.iter().min_by_key(|(_, v)| v.created).map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+        map.insert(id.clone(), CachedPlan { created: now, items });
+        id
+    }
+
+    fn page(&self, id: &str, page: usize) -> Result<PlanPageDto, String> {
+        if page == 0 {
+            return Err("页码从 1 开始".to_string());
+        }
+        let map = self.inner.lock().unwrap();
+        let plan = map
+            .get(id)
+            .ok_or_else(|| "解析结果已过期或不存在，请重新解析".to_string())?;
+        let total = plan.items.len();
+        let start = (page - 1).saturating_mul(PLAN_PAGE_SIZE);
+        let items: Vec<PlanDto> =
+            plan.items.iter().skip(start).take(PLAN_PAGE_SIZE).cloned().collect();
+        Ok(PlanPageDto {
+            parse_id: id.to_string(),
+            page,
+            page_size: PLAN_PAGE_SIZE,
+            total_items: total,
+            items,
+        })
+    }
+}
+
 /// 解析结果：结构化给前端渲染。
 ///
 /// `items` 是统一后的下载计划（单视频 / 分P / 合集都归一成条目列表，
-/// 合集会通过分页接口拉全集），前端勾选后逐条提交 `download_start`。
+/// 合集会通过分页接口拉全集）的**第 1 页**，后续页用 `parse_id` +
+/// `parse_page` 取。前端勾选后逐条提交 `download_start`。
 #[derive(Debug, Serialize)]
 pub struct ParseResult {
     pub bvid: String,
@@ -63,14 +133,39 @@ pub struct ParseResult {
     pub declared_total: Option<usize>,
     /// 合集预览是否被服务端截断。
     pub truncated: bool,
+    /// 分页取后续页的令牌（后端缓存，30 分钟内有效）。
+    pub parse_id: String,
+    /// 计划条目总数（跨页合计）。
+    pub total_items: usize,
+    /// 当前返回的页码（从 1 开始）。
+    pub page: usize,
+    /// 每页条目数。
+    pub page_size: usize,
+    /// 当前页条目（最多 `page_size` 条）。
     pub items: Vec<PlanDto>,
+    /// 同组任务标识：合集 `season:<id>`、分P `multipart:<bvid>`、单视频 null。
+    pub group_id: Option<String>,
+    /// 同组展示用标题（合集名 / 视频标题）。
+    pub group_title: String,
+    /// 分组类型：collection / multipart / single。
+    pub group_kind: String,
     /// 当前账号可选的画质列表（降序）。
     pub qualities: Vec<QualityDto>,
     /// 当前账号可选的音质列表（从高到低，qn 供偏好选择）。
     pub audios: Vec<QualityDto>,
 }
 
+/// 按页取解析计划的返回。
 #[derive(Debug, Serialize)]
+pub struct PlanPageDto {
+    pub parse_id: String,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_items: usize,
+    pub items: Vec<PlanDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PlanDto {
     pub index: usize,
     pub bvid: String,
@@ -89,12 +184,24 @@ pub struct QualityDto {
 }
 
 #[tauri::command]
-async fn parse_video(bv: String) -> Result<ParseResult, String> {
+async fn parse_video(
+    cache: tauri::State<'_, Arc<ParseCache>>,
+    bv: String,
+) -> Result<ParseResult, String> {
     logging::info(&format!("parse_video: {bv}"));
-    parse_video_impl(&bv).await.map_err(|e| fail("解析视频", e))
+    parse_video_impl(&bv, &cache).await.map_err(|e| fail("解析视频", e))
 }
 
-async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
+#[tauri::command]
+fn parse_page(
+    cache: tauri::State<'_, Arc<ParseCache>>,
+    parse_id: String,
+    page: usize,
+) -> Result<PlanPageDto, String> {
+    cache.page(&parse_id, page)
+}
+
+async fn parse_video_impl(bv: &str, cache: &ParseCache) -> anyhow::Result<ParseResult> {
     let bvid = bili_api::resolve_bvid(bv).await?;
     let (cfg, _) = Config::load_robust().unwrap_or_default();
     let mut client = BiliClient::new_with_fingerprint().await?;
@@ -149,6 +256,45 @@ async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
         })
         .collect();
 
+    // 同组任务信息（任务页按 group_id 合并成堆叠卡片）
+    let (group_kind, group_id, group_title) = match plan.kind {
+        DownloadKind::Collection => {
+            let title = info
+                .season
+                .as_ref()
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| info.title.clone());
+            let id = info
+                .season
+                .as_ref()
+                .map(|s| format!("season:{}", s.id))
+                .unwrap_or_else(|| format!("collection:{}", info.bvid));
+            ("collection", Some(id), title)
+        }
+        DownloadKind::MultiPart => (
+            "multipart",
+            Some(format!("multipart:{}", info.bvid)),
+            info.title.clone(),
+        ),
+        DownloadKind::Single => ("single", None, info.title.clone()),
+    };
+    let all_items: Vec<PlanDto> = plan
+        .items
+        .iter()
+        .map(|it| PlanDto {
+            index: it.index,
+            bvid: it.bvid.clone(),
+            cid: it.cid,
+            title: it.title.clone(),
+            duration: it.duration,
+            page: it.page,
+            episode: it.episode,
+        })
+        .collect();
+    let total_items = all_items.len();
+    let items: Vec<PlanDto> = all_items.iter().take(PLAN_PAGE_SIZE).cloned().collect();
+    let parse_id = cache.insert(all_items);
+
     Ok(ParseResult {
         season_title: info
             .season
@@ -165,19 +311,14 @@ async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
         kind_label: plan.kind.label().to_string(),
         declared_total: plan.declared_total,
         truncated: plan.is_truncated(),
-        items: plan
-            .items
-            .iter()
-            .map(|it| PlanDto {
-                index: it.index,
-                bvid: it.bvid.clone(),
-                cid: it.cid,
-                title: it.title.clone(),
-                duration: it.duration,
-                page: it.page,
-                episode: it.episode,
-            })
-            .collect(),
+        parse_id,
+        total_items,
+        page: 1,
+        page_size: PLAN_PAGE_SIZE,
+        items,
+        group_id,
+        group_title,
+        group_kind: group_kind.to_string(),
         qualities,
         audios,
     })
@@ -208,6 +349,12 @@ async fn download_start(
     prefer_qn: i64,
     prefer_codec: String,
     prefer_audio_qn: i64,
+    // 同组标识（合集 `season:<id>` / 分P `multipart:<bvid>`；单视频传 null）
+    group_id: Option<String>,
+    // 同组展示标题（合集名 / 视频标题）
+    group_title: Option<String>,
+    // 分组类型：collection / multipart / single
+    group_kind: Option<String>,
 ) -> Result<u64, String> {
     let kind = match kind.as_str() {
         "multipart" => DownloadKind::MultiPart,
@@ -280,6 +427,9 @@ async fn download_start(
         prefer_audio_qn: audio_qn,
         on_conflict: cfg.on_conflict.clone(),
         cover_url,
+        group_id,
+        group_title: group_title.unwrap_or_default(),
+        group_kind: group_kind.unwrap_or_default(),
     };
     let display_title = match kind {
         DownloadKind::MultiPart => format!("{ctx_title} P{index:02}"),
@@ -1025,6 +1175,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(mgr.clone())
+        .manage(Arc::new(ParseCache::default()))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let mgr = window.state::<Arc<DownloadManager>>();
@@ -1041,6 +1192,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             parse_video,
+            parse_page,
             download_start,
             dl_list,
             dl_pause,

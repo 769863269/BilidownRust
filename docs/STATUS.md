@@ -20,14 +20,19 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   `set_global_speed_limit`（跨任务/分片共享令牌桶，支持运行时改值）
 - `bili-core` 的 `net` 模块：进程级代理设置（HTTP/SOCKS），`bili-api` 与 `downloader` 建 Client 时读取并应用
 - `bili-cli`：命令行全功能（parse/download/login/audio/danmaku/subtitle/nfo/batch/mix/setting/history/export/import/srt2txt 等）
-- `src-tauri` GUI 后端：27 个 Tauri 命令（parse_video / download_start / dl_* / login_* / import_cookie / get_settings / set_setting（保存后即时应用并发队列/限速/代理）/ history_*（list / export / import / remove）/ open_path / mix_files / extract_audio_file / log_dir_path / open_log_dir / check_update / open_url / ui_ready）
+- `src-tauri` GUI 后端：29 个 Tauri 命令（parse_video / parse_page / download_start / dl_* / login_* / import_cookie / get_settings / set_setting（保存后即时应用并发队列/限速/代理）/ reset_settings / history_*（list / export / import / remove）/ open_path / mix_files / extract_audio_file / log_dir_path / open_log_dir / check_update / open_url / ui_ready）
+- 解析计划分页：`parse_video` 只把第 1 页（50 项）与 `parse_id` 推给前端，完整计划缓存在后端
+  `ParseCache`（TTL 30 分钟、最多 32 份），`parse_page(parse_id, page)` 按需取页；任务 DTO 增加
+  `group_id / group_title / group_kind / cover_url`，用于把同一合集/分P 的跨批次任务合并展示
 - 持久化运行日志 `logging.rs`：配置目录 `logs/bilidown-gui.log`，2MiB 轮转；启动/解析/提交/完成/失败
   关键事件均落盘；失败任务保留原始错误链，界面展示分类后的文案
 
 ### GUI（Vue3 + Tauri 2 WebView2，六个页面）
 - 下载页：粘贴 BV/av/短链（多行批量）→ 解析卡片 → 分P/合集列表（每页 50 项分页、同时最多 6 个提交并发）
   → 画质/编码/音质选择（音质按 64K/132K/192K/杜比/Hi-Res 档位，0 = 自动最高）→ 下载
-- 任务页：实时进度、分片/混流阶段进度、暂停/继续/取消/重试/移除记录/打开目录、批量操作、详情展开
+- 任务页：实时进度、分片/混流阶段进度、暂停/继续/取消/重试/移除记录/打开目录、详情展开；
+  同一 group_id 的合集/分P 任务合并成一张可展开的**堆叠卡片**（合计进度/速度/剩余时间、状态计数、
+  组级暂停/继续/取消/重试失败/打开目录/移除记录；展开后逐项操作），单视频任务保持独立卡片
 - 账号页：扫码登录 / Cookie 粘贴登录（备用，校验 SESSDATA 后经 nav 确认登录态并保存）/ 登录态显示 / 退出
 - 设置页：配置项分组查看与修改（新增「网络与并发」组：queue_concurrency 1–8、speed_limit_kib 全局总限速
   KiB/s（0=不限）、proxy 代理地址）、prefer_audio_qn 音质偏好、选择目录/文件、更新检查（当前版本 / 检查更新 / 发现新版本时显示更新说明并可打开 Release 下载页）、日志目录
@@ -79,12 +84,21 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   已真机点击验证切换按钮与设置页「恢复默认」渲染）；下载页输入框支持直接拖入链接文字；
   设置页「恢复默认」可把除登录态外的设置恢复默认（`reset_settings` 命令）；打包脚本支持 `-NoFFmpeg` 精简包；
   新增 `.github/workflows/ci.yml`（Windows：前端 vitest + vue-tsc/vite build + `cargo test --workspace` + release 构建）。
+- 合集分页与任务分组（2026-12-21）：下载页合集/分P 列表改为后端按页取数（每页 50 项，翻页缓存、跨页勾选保持）。
+  真机验证：解析 99 集合集 BV1Zr4y1a7ta（敬汉卿）→ 显示「第 1 / 2 页（每页 50 项，共 99 项）」，
+  点「下一页」正确显示 E51–E99 且保持已选 99/99；取消全选后跨页勾选 E01 与 E51 并提交 →
+  任务页合并为一张堆叠卡片「敬汉卿 · 合集 · 已提交 2 项 · 119.4 MB / 119.4 MB · 已完成 · 完成 2」，
+  展开后逐项显示 87.2 MB（E01）与 32.2 MB（E51）两个子任务；筛选切到「已暂停」显示暂无任务，
+  切回「全部」恢复；点组级「移除记录（2）」成功移除两条记录、提示不删文件、磁盘文件保留；
+  测试下载的文件与 history 记录已清理（恢复为 3 条既有记录）。
 
 ## ⚠️ 已知问题 / 待办
 
 1. 视频画质上限依赖 cookie：未登录只能 480P/360P；大会员视频画质（4K/HDR/杜比视界/8K）已接线但缺大会员账号真机验证。
    音质选择已实现（`prefer_audio_qn` 设置 + 卡片音质下拉；自动取最高 / 指定档位 / 不存在时回退）。
-2. 合集/分P 大列表：前端已按 50 项分页 + 有限并发提交（一次解析仍返回全部条目，后端分页接口已用 30/页 拉取）。
+2. ~~合集/分P 大列表~~ 已处理（2026-12-21）：后端解析结果按页返回（`parse_video` 第 1 页 + `parse_page` 翻页），
+   前端 50 项/页、跨页勾选保持、提交限并发；任务页按 group_id 合并堆叠卡片。剩余：合集分页拉取仍是一次性
+   把全部条目存进后端缓存（99 集/首页真机验证；更大合集受 B 站接口页数与风控限制）。
 3. ffmpeg 220MB 随包：体积大。已提供 `tools\package.ps1 -NoFFmpeg` 精简包（不含 ffmpeg，用户自行放置/安装）；静态裁剪未做。
 4. ~~GUI 错误提示裸文本~~ 已处理（2026-12-18）：失败/异常经 `user_error::classify` 转分类文案 + 原始详情，全量落盘日志（设置 → 日志）。
 5. ~~更新检查占位~~ 已处理（2026-12-18）：更新检查已接入真实仓库 Releases 并暴露到 GUI 设置页与启动静默提示；仓库尚无 Release，后续发布 Release 后即可生效（不做自动覆盖安装）。
@@ -106,5 +120,5 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   `http://localhost:1420`），并在 `gui/` 下 `pnpm run dev`
 - 打包：`tools\package.ps1`（需先杀 bilidown-gui 进程；脚本带 BOM）
 - 手动复制 exe 部署需 `icacls <exe> /setintegritylevel Medium`（否则 explorer 打不开）
-- 测试：`cargo test --workspace`（177 个）；前端 `cd gui && pnpm test`（vitest 20 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移）
+- 测试：`cargo test --workspace`（177 个）；前端 `cd gui && pnpm test`（vitest 28 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移/任务分组聚合）
 - git 陷阱：`src-tauri/gen/`、`*.recovered`、`debug.log`、截图与 release 产物均不入库

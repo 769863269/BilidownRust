@@ -75,6 +75,14 @@ pub struct GuiJob {
     pub prefer_audio_qn: i64,
     pub on_conflict: String,
     pub cover_url: String,
+    /// 同组任务标识（合集 `season:<id>` / 分P `multipart:<bvid>`；单视频为 None）。
+    /// 旧版 tasks.json 没有这些字段，按默认值读。
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub group_title: String,
+    #[serde(default)]
+    pub group_kind: String,
 }
 
 /// 推给前端的任务快照 DTO
@@ -98,6 +106,12 @@ pub struct TaskDto {
     pub fraction: f64,
     /// 混流阶段进度（0.0..=1.0）；仅 stage == "muxing"（或刚结束）时有意义。
     pub mux_fraction: f64,
+    /// 同组任务标识（合集 / 分P 任务用于合并卡片展示；单视频为 None）。
+    pub group_id: Option<String>,
+    pub group_title: String,
+    pub group_kind: String,
+    /// 封面地址（任务页分组卡片展示用）。
+    pub cover_url: String,
 }
 
 /// 提交时记录的任务元信息（队列本身只有状态/进度，不含业务字段）
@@ -386,6 +400,10 @@ impl DownloadManager {
                     speed_bps: t.progress.speed_bps as u64,
                     fraction: t.progress.fraction() as f64,
                     mux_fraction: t.progress.mux_fraction as f64,
+                    group_id: m.as_ref().and_then(|m| m.job.group_id.clone()),
+                    group_title: m.as_ref().map(|m| m.job.group_title.clone()).unwrap_or_default(),
+                    group_kind: m.as_ref().map(|m| m.job.group_kind.clone()).unwrap_or_default(),
+                    cover_url: m.as_ref().map(|m| m.job.cover_url.clone()).unwrap_or_default(),
                 }
             })
             .collect()
@@ -590,6 +608,9 @@ async fn run_gui_download(
         prefer_audio_qn,
         on_conflict,
         cover_url,
+        group_id: _,
+        group_title: _,
+        group_kind: _,
     } = job;
 
     let mut client = BiliClient::new_with_fingerprint().await?;
@@ -887,6 +908,9 @@ mod tests {
             prefer_audio_qn: 0,
             on_conflict: "timestamp".into(),
             cover_url: String::new(),
+            group_id: None,
+            group_title: String::new(),
+            group_kind: String::new(),
         }
     }
 

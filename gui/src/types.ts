@@ -23,10 +23,30 @@ export interface ParseResult {
   season_title: string;
   declared_total: number | null;
   truncated: boolean;
+  /** 分页取后续页的令牌（后端缓存） */
+  parse_id: string;
+  /** 计划条目总数（跨页合计） */
+  total_items: number;
+  /** 当前返回的页码（从 1 开始） */
+  page: number;
+  /** 每页条目数 */
+  page_size: number;
+  /** 当前页条目 */
   items: PlanDto[];
+  /** 同组任务标识：合集 season:<id>、分P multipart:<bvid>、单视频 null */
+  group_id: string | null;
+  group_title: string;
+  group_kind: string;
   qualities: QualityDto[];
   /** 可选的音质档位（码率/杜比/Hi-Res），按音质从高到低排列 */
   audios: QualityDto[];
+}
+export interface PlanPageDto {
+  parse_id: string;
+  page: number;
+  page_size: number;
+  total_items: number;
+  items: PlanDto[];
 }
 export interface TaskDto {
   id: number;
@@ -46,6 +66,11 @@ export interface TaskDto {
   speed_bps: number;
   fraction: number;
   mux_fraction: number;
+  /** 同组任务标识（合集 / 分P 任务合并卡片展示；单视频为空） */
+  group_id?: string | null;
+  group_title?: string;
+  group_kind?: string;
+  cover_url?: string;
 }
 export interface QrDto { key: string; svg: string }
 export interface LoginPollDto { state: string; uid: number; uname: string; is_vip: boolean }

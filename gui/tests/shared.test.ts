@@ -3,7 +3,7 @@ import {
   fmtDur, fmtBytes, fmtSpeed, fmtTime,
   stateLabel, stageLabel,
   canPause, canResume, canCancel, canRetry,
-  notice, noticeOk, notify, tasks, handleSnapshot,
+  notice, noticeOk, notify, tasks, handleSnapshot, groupTasks,
 } from "../src/shared";
 import type { TaskDto } from "../src/types";
 
@@ -165,5 +165,93 @@ describe("handleSnapshot 状态迁移提示", () => {
     handleSnapshot([task(3, "paused")]);
     handleSnapshot([task(3, "running")]);
     expect(notice.value).toBe("");
+  });
+});
+
+describe("groupTasks 合集 / 分P 任务分组", () => {
+  it("空列表返回空分组", () => {
+    expect(groupTasks([])).toEqual([]);
+  });
+
+  it("无 group_id 的任务各自成组", () => {
+    const gs = groupTasks([task(1, "running"), task(2, "done", "另一个")]);
+    expect(gs).toHaveLength(2);
+    expect(gs[0].key).toBe("t:1");
+    expect(gs[0].groupId).toBeNull();
+    expect(gs[1].key).toBe("t:2");
+    expect(gs[0].title).toBe("t1");
+    expect(gs[1].title).toBe("另一个");
+  });
+
+  it("相同 group_id 的跨批次任务合并为一组，按 id 升序，取首个任务的组信息", () => {
+    const a = { ...task(5, "done", "P2"), group_id: "multipart:BV1x", group_title: "某分P视频", group_kind: "multipart", cover_url: "http://cover/a.jpg" };
+    const b = { ...task(2, "done", "P1"), group_id: "multipart:BV1x", group_title: "某分P视频", group_kind: "multipart", cover_url: "http://cover/b.jpg" };
+    const gs = groupTasks([a, b]);
+    expect(gs).toHaveLength(1);
+    expect(gs[0].key).toBe("g:multipart:BV1x");
+    expect(gs[0].groupId).toBe("multipart:BV1x");
+    expect(gs[0].title).toBe("某分P视频");
+    expect(gs[0].kind).toBe("multipart");
+    expect(gs[0].cover_url).toBe("http://cover/b.jpg");
+    expect(gs[0].tasks.map(t => t.id)).toEqual([2, 5]);
+    expect(gs[0].counts.done).toBe(2);
+  });
+
+  it("不同 group_id 的组互不合并，也不与无组任务合并", () => {
+    const g1 = { ...task(1, "running"), group_id: "season:11", group_kind: "collection" };
+    const g2 = { ...task(2, "running"), group_id: "season:22", group_kind: "collection" };
+    const solo = task(3, "running");
+    const gs = groupTasks([g1, solo, g2]);
+    expect(gs.map(g => g.key)).toEqual(["g:season:11", "t:3", "g:season:22"]);
+  });
+
+  it("复合状态优先级：失败 > 下载中 > 排队 > 暂停 > 取消 > 完成", () => {
+    const mk = (id: number, state: string, extra = {}) => ({ ...task(id, state), group_id: "season:9", ...extra });
+    expect(groupTasks([mk(1, "done"), mk(2, "cancelled")])[0].state).toBe("cancelled");
+    expect(groupTasks([mk(1, "done"), mk(2, "paused")])[0].state).toBe("paused");
+    expect(groupTasks([mk(1, "paused"), mk(2, "queued")])[0].state).toBe("queued");
+    expect(groupTasks([mk(1, "queued"), mk(2, "running")])[0].state).toBe("running");
+    expect(groupTasks([mk(1, "running"), mk(2, "failed")])[0].state).toBe("failed");
+    expect(groupTasks([mk(1, "done"), mk(2, "done")])[0].state).toBe("done");
+  });
+
+  it("聚合字节/进度/速度，混流任务不计入速度并单独统计 mux_fraction", () => {
+    const transfer = {
+      ...task(1, "running"), group_id: "season:9",
+      downloaded: 30, total: 100, speed_bps: 1000, fraction: 0.3, mux_fraction: 0,
+    };
+    const mux = {
+      ...task(2, "running"), group_id: "season:9", stage: "muxing",
+      downloaded: 100, total: 100, speed_bps: 5000, fraction: 1, mux_fraction: 0.4,
+    };
+    const done = { ...task(3, "done"), group_id: "season:9", downloaded: 50, total: 100, fraction: 0.5 };
+    const g = groupTasks([transfer, mux, done])[0];
+    expect(g.total).toBe(300);
+    expect(g.downloaded).toBe(180);
+    expect(g.speed_bps).toBe(1000); // 仅非混流的 running 任务计入
+    expect(g.fraction).toBeCloseTo(0.6);
+    expect(g.muxing).toBe(1);
+    expect(g.mux_fraction).toBeCloseTo(0.4);
+    expect(g.stage).toBe("transfer"); // 同时存在下载中的传输任务
+    expect(g.counts).toMatchObject({ running: 2, done: 1 });
+  });
+
+  it("组内只剩混流任务时阶段为 muxing，占比取 mux_fraction", () => {
+    const mux = {
+      ...task(1, "running"), group_id: "season:9", stage: "muxing",
+      downloaded: 100, total: 100, fraction: 1, mux_fraction: 0.75,
+    };
+    const g = groupTasks([mux])[0];
+    expect(g.stage).toBe("muxing");
+    expect(g.mux_fraction).toBeCloseTo(0.75);
+    expect(g.speed_bps).toBe(0);
+  });
+
+  it("total 为 0（未声明大小）时 fraction 退化为完成占比", () => {
+    const a = { ...task(1, "done"), group_id: "multipart:X" };
+    const b = { ...task(2, "running"), group_id: "multipart:X" };
+    const g = groupTasks([a, b])[0];
+    expect(g.total).toBe(0);
+    expect(g.fraction).toBeCloseTo(0.5);
   });
 });

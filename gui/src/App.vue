@@ -182,6 +182,7 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
   padding: 8px 4px; cursor: pointer;
 }
 .items label:hover { background: #fafbfd; }
+.items .loading-row { padding: 8px 4px; font-size: 0.88rem; }
 .idx { color: #fb7299; font-weight: 600; min-width: 36px; font-size: 0.88rem; }
 .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dur { color: #999; font-size: 0.85rem; }
@@ -311,6 +312,40 @@ button.ghost.danger { color: #c0392b; border-color: #f5b7b1; }
 .t-detail .dim { display: block; margin-bottom: 2px; font-size: 0.78rem; }
 .t-detail code { word-break: break-all; color: #2c3e50; }
 
+/* 任务页：合集 / 分P 任务合并为堆叠卡片 */
+.task-group { position: relative; margin-bottom: 16px; padding-bottom: 12px; }
+.task-group .g-card {
+  position: relative; z-index: 2;
+  background: #fff; border: 1px solid #e3e6ee; border-radius: 12px;
+  padding: 14px 18px;
+}
+/* 折叠时的堆叠效果：卡片下方露出两层错位的底边 */
+.task-group:not(.open)::before {
+  content: ""; position: absolute; left: 10px; right: 10px; top: 8px; bottom: 4px;
+  border-radius: 12px; background: #fff; border: 1px solid #e3e6ee; z-index: 1;
+  box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+}
+.task-group:not(.open)::after {
+  content: ""; position: absolute; left: 22px; right: 22px; top: 16px; bottom: 0;
+  border-radius: 12px; background: #fff; border: 1px solid #e3e6ee; z-index: 0;
+}
+.task-group.failed .g-card { border-color: #f5b7b1; }
+.task-group.done .g-card { opacity: 0.8; }
+.g-head { display: flex; align-items: flex-start; gap: 12px; }
+.g-cover { width: 96px; height: 60px; object-fit: cover; border-radius: 8px; flex-shrink: 0; background: #eef0f4; }
+.g-title {
+  flex: 1; min-width: 0; font-weight: 700; font-size: 1rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.g-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.g-actions button { padding: 5px 12px; font-size: 0.82rem; }
+.g-children { margin-top: 12px; border-top: 1px dashed #e3e6ee; padding-top: 6px; }
+.t-child { padding: 10px 4px 8px; border-bottom: 1px solid #f5f6fa; }
+.t-child:last-child { border-bottom: none; }
+.t-child.done { opacity: 0.75; }
+.t-child.failed .t-title { color: #c0392b; }
+.g-breakdown { color: #999; font-size: 0.8rem; }
+
 /* 设置页扩展 */
 .settings-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .settings-head h2 { margin: 0 0 6px; }
@@ -361,4 +396,10 @@ body[data-theme="dark"] .update-card .update-notes { background: #181b23; border
 body[data-theme="dark"] .t-detail code,
 body[data-theme="dark"] .t-pct,
 body[data-theme="dark"] .setting-name { color: #dfe3ec; }
+body[data-theme="dark"] .task-group .g-card,
+body[data-theme="dark"] .task-group:not(.open)::before,
+body[data-theme="dark"] .task-group:not(.open)::after { background: #1e212a; border-color: #2e323e; }
+body[data-theme="dark"] .g-children { border-top-color: #2e323e; }
+body[data-theme="dark"] .t-child { border-bottom-color: #262a34; }
+body[data-theme="dark"] .t-child.failed .t-title { color: #f5b7b1; }
 </style>
