@@ -183,9 +183,24 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 }
 .items label:hover { background: #fafbfd; }
 .items .loading-row { padding: 8px 4px; font-size: 0.88rem; }
+.items.loading { opacity: 0.55; transition: opacity 0.15s; }
 .idx { color: #fb7299; font-weight: 600; min-width: 36px; font-size: 0.88rem; }
 .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dur { color: #999; font-size: 0.85rem; }
+
+/* 下载页：分页条（列表下方） */
+.pager {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 8px 14px;
+  margin-top: 10px; padding-top: 10px;
+  border-top: 1px solid #f0f1f5;
+}
+.pager-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pager-num { min-width: 32px; padding-left: 8px; padding-right: 8px; text-align: center; }
+.pager-num.active { background: #fce3ea; border-color: #fb7299; color: #fb7299; font-weight: 600; }
+.pager-num.active:hover { background: #fce3ea; color: #fb7299; }
+.pager-ellipsis { color: #999; padding: 0 2px; user-select: none; }
+.pager-info { color: #999; font-size: 0.85rem; white-space: nowrap; }
 
 /* 任务页 */
 .tasks { list-style: none; margin: 0; padding: 0; }
@@ -384,6 +399,11 @@ body[data-theme="dark"] .notice.err { background: #3a1d1d; color: #f5b7b1; borde
 body[data-theme="dark"] .items li,
 body[data-theme="dark"] .setting-row { border-color: #262a34; }
 body[data-theme="dark"] .items label:hover { background: #232733; }
+body[data-theme="dark"] .pager { border-top-color: #2a2e3a; }
+body[data-theme="dark"] .pager-num.active { background: #3b2530; border-color: #fb7299; color: #fb7299; }
+body[data-theme="dark"] .pager-num.active:hover { background: #3b2530; color: #fb7299; }
+body[data-theme="dark"] .pager-ellipsis,
+body[data-theme="dark"] .pager-info { color: #8a91a2; }
 body[data-theme="dark"] .t-detail { background: #181b23; border-color: #2a2e3a; }
 body[data-theme="dark"] .tag,
 body[data-theme="dark"] .badge { background: #2b3040; color: #c3c9d6; }

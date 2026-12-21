@@ -3,7 +3,7 @@ import {
   fmtDur, fmtBytes, fmtSpeed, fmtTime,
   stateLabel, stageLabel,
   canPause, canResume, canCancel, canRetry,
-  notice, noticeOk, notify, tasks, handleSnapshot, groupTasks,
+  notice, noticeOk, notify, tasks, handleSnapshot, groupTasks, pageList,
 } from "../src/shared";
 import type { TaskDto } from "../src/types";
 
@@ -253,5 +253,36 @@ describe("groupTasks 合集 / 分P 任务分组", () => {
     const g = groupTasks([a, b])[0];
     expect(g.total).toBe(0);
     expect(g.fraction).toBeCloseTo(0.5);
+  });
+});
+
+describe("pageList 分页页码序列", () => {
+  it("单页时只有 1", () => {
+    expect(pageList(1, 1)).toEqual([1]);
+    expect(pageList(5, 1)).toEqual([1]);
+  });
+  it("页数不超过 5 时全部列出", () => {
+    expect(pageList(1, 2)).toEqual([1, 2]);
+    expect(pageList(1, 5)).toEqual([1, 2, 3, 4, 5]);
+  });
+  it("靠前时展示首页与当前页之后，尾部用省略号", () => {
+    expect(pageList(1, 10)).toEqual([1, 2, "…", 10]);
+    expect(pageList(2, 10)).toEqual([1, 2, 3, "…", 10]);
+  });
+  it("居中时两端都用省略号，保留当前页前后各一页", () => {
+    expect(pageList(5, 10)).toEqual([1, "…", 4, 5, 6, "…", 10]);
+  });
+  it("靠后时首部用省略号", () => {
+    expect(pageList(10, 10)).toEqual([1, "…", 9, 10]);
+    expect(pageList(9, 10)).toEqual([1, "…", 8, 9, 10]);
+  });
+  it("越界页码夹紧到合法范围", () => {
+    expect(pageList(0, 10)).toEqual([1, 2, "…", 10]);
+    expect(pageList(99, 10)).toEqual([1, "…", 9, 10]);
+  });
+  it("99 项 / 每页 10 项 = 10 页，第 4 页序列正确", () => {
+    const pages = Math.ceil(99 / 10);
+    expect(pages).toBe(10);
+    expect(pageList(4, pages)).toEqual([1, "…", 3, 4, 5, "…", 10]);
   });
 });

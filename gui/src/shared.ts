@@ -132,6 +132,28 @@ export function groupTasks(list: TaskDto[]): TaskGroup[] {
   return out;
 }
 
+/**
+ * 分页条的页码序列：始终包含首页、末页和当前页前后各一页，
+ * 中间断档用 "…" 占位。total 为总页数（>=1），current 会被夹紧到合法范围。
+ * 例：pageList(5, 10) → [1, "…", 4, 5, 6, "…", 10]。导出以便单测。
+ */
+export function pageList(current: number, total: number): (number | "…")[] {
+  const pages = Math.max(1, Math.floor(total));
+  const cur = Math.min(Math.max(1, Math.floor(current)), pages);
+  if (pages <= 1) return [1];
+  if (pages <= 5) return Array.from({ length: pages }, (_, i) => i + 1);
+  const wanted = new Set<number>([1, pages, cur - 1, cur, cur + 1]);
+  const nums = [...wanted].filter(p => p >= 1 && p <= pages).sort((a, b) => a - b);
+  const out: (number | "…")[] = [];
+  let prev = 0;
+  for (const p of nums) {
+    if (prev && p - prev > 1) out.push("…");
+    out.push(p);
+    prev = p;
+  }
+  return out;
+}
+
 // ---------- 任务列表（全局单例：顶栏红点 + 任务页共用） ----------
 
 export const tasks = ref<TaskDto[]>([]);

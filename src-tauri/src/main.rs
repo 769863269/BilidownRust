@@ -45,7 +45,7 @@ fn fail_display(context: &str, e: impl std::fmt::Display) -> String {
 // ---------- 解析 ----------
 
 /// 解析结果每页条目数：大分P/大合集按页展示，也按页向后端取数据。
-pub const PLAN_PAGE_SIZE: usize = 50;
+pub const PLAN_PAGE_SIZE: usize = 10;
 /// 解析计划缓存有效期与最大条目数（只在用户查看/提交期间需要）。
 const PLAN_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAN_CACHE_MAX: usize = 32;

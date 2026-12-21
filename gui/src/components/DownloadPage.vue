@@ -4,7 +4,7 @@
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { ParseResult, PlanDto, PlanPageDto } from "../types";
-import { fmtDur, fmtTime, notify } from "../shared";
+import { fmtDur, fmtTime, notify, pageList } from "../shared";
 
 const emit = defineEmits<{ submitted: []; openSettings: [] }>();
 
@@ -26,7 +26,7 @@ interface ParsedCard {
 /** 一次最多解析的链接条数，避免误粘贴一大段文本时长时间打接口 */
 const MAX_LINKS = 20;
 /** 默认每页条数（后端 parse_page 返回的 page_size 优先） */
-const ITEMS_PAGE_SIZE = 50;
+const ITEMS_PAGE_SIZE = 10;
 /** 一次批量提交的并发上限：几百个 invoke 一起发会卡住 WebView 消息队列 */
 const SUBMIT_BATCH = 6;
 
@@ -101,13 +101,16 @@ function pagedItems(card: ParsedCard) {
   return card.pageItems[p] ?? [];
 }
 function isPageLoading(card: ParsedCard) {
-  return !!card.loadingPages[currentPage(card)];
+  return isPageBusy(card);
+}
+function isPageBusy(card: ParsedCard) {
+  return Object.keys(card.loadingPages).length > 0;
 }
 
 /** 确保某一页条目已加载（懒加载 + 去重）；失败时提示并保持空列表。 */
-async function ensurePage(card: ParsedCard, page: number): Promise<void> {
+async function ensurePage(card: ParsedCard, page: number): Promise<boolean> {
   const p = Math.min(Math.max(1, page), pageCount(card));
-  if (card.pageItems[p]) return;
+  if (card.pageItems[p]) return true;
   const key = `${card.info.parse_id}:${p}`;
   let pending = pageLoads.get(key);
   if (!pending) {
@@ -127,12 +130,16 @@ async function ensurePage(card: ParsedCard, page: number): Promise<void> {
     pageLoads.set(key, pending);
   }
   await pending;
+  return !!card.pageItems[p];
 }
 
 async function goPage(card: ParsedCard, page: number) {
   const p = Math.min(Math.max(1, page), pageCount(card));
-  itemPages.value = { ...itemPages.value, [card.key]: p };
-  await ensurePage(card, p);
+  if (p === currentPage(card) || isPageBusy(card)) return;
+  // 先加载再翻页：加载失败时停留在当前页，避免列表闪成空白
+  if (await ensurePage(card, p)) {
+    itemPages.value = { ...itemPages.value, [card.key]: p };
+  }
 }
 
 /** 支持把链接文本（含 b23.tv / BV / av）直接拖进输入框；多行保留。 */
@@ -367,7 +374,7 @@ async function submitDownloads() {
         </button>
       </div>
 
-      <ul class="items">
+      <ul :class="['items', { loading: isPageLoading(card) }]">
         <li v-if="isPageLoading(card) && pagedItems(card).length === 0" class="dim loading-row">加载中…</li>
         <li v-for="it in pagedItems(card)" :key="it.index">
           <label>
@@ -382,15 +389,45 @@ async function submitDownloads() {
           </label>
         </li>
       </ul>
-      <div v-if="pageCount(card) > 1" class="row pager">
-        <button class="ghost small" :disabled="currentPage(card) <= 1" @click="goPage(card, currentPage(card) - 1)">上一页</button>
-        <span class="sub dim">
-          第 {{ currentPage(card) }} / {{ pageCount(card) }} 页（每页 {{ pageSize(card) }} 项，共 {{ card.info.total_items }} 项）
+      <nav v-if="pageCount(card) > 1" class="pager" aria-label="列表分页">
+        <div class="pager-btns">
+          <button
+            class="ghost small"
+            aria-label="第一页"
+            :disabled="isPageLoading(card) || currentPage(card) <= 1"
+            @click="goPage(card, 1)"
+          >«</button>
+          <button
+            class="ghost small"
+            :disabled="isPageLoading(card) || currentPage(card) <= 1"
+            @click="goPage(card, currentPage(card) - 1)"
+          >上一页</button>
+          <template v-for="(p, i) in pageList(currentPage(card), pageCount(card))" :key="i">
+            <span v-if="p === '…'" class="pager-ellipsis">…</span>
+            <button
+              v-else
+              :class="['ghost', 'small', 'pager-num', { active: p === currentPage(card) }]"
+              :aria-current="p === currentPage(card) ? 'page' : undefined"
+              :disabled="isPageLoading(card)"
+              @click="goPage(card, p)"
+            >{{ p }}</button>
+          </template>
+          <button
+            class="ghost small"
+            :disabled="isPageLoading(card) || currentPage(card) >= pageCount(card)"
+            @click="goPage(card, currentPage(card) + 1)"
+          >下一页</button>
+          <button
+            class="ghost small"
+            aria-label="最后一页"
+            :disabled="isPageLoading(card) || currentPage(card) >= pageCount(card)"
+            @click="goPage(card, pageCount(card))"
+          >»</button>
+        </div>
+        <span class="pager-info">
+          共 {{ card.info.total_items }} 项 · 每页 {{ pageSize(card) }} 项<span v-if="isPageLoading(card)"> · 加载中…</span>
         </span>
-        <button class="ghost small" :disabled="currentPage(card) >= pageCount(card)" @click="goPage(card, currentPage(card) + 1)">下一页</button>
-        <span class="spacer" />
-        <button class="ghost small" @click="goPage(card, 1)">回到第 1 页</button>
-      </div>
+      </nav>
     </div>
   </section>
 </template>
