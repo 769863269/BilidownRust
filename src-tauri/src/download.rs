@@ -70,6 +70,9 @@ pub struct GuiJob {
     pub base_dir: PathBuf,
     pub prefer_qn: i64,
     pub prefer_codec: String,
+    /// 偏好音质 qn（0 = 自动取最高码率）。旧版 tasks.json 没有该字段，按默认 0 读。
+    #[serde(default)]
+    pub prefer_audio_qn: i64,
     pub on_conflict: String,
     pub cover_url: String,
 }
@@ -584,6 +587,7 @@ async fn run_gui_download(
         base_dir,
         prefer_qn,
         prefer_codec,
+        prefer_audio_qn,
         on_conflict,
         cover_url,
     } = job;
@@ -623,7 +627,7 @@ async fn run_gui_download(
         .select_video(*prefer_qn, prefer_codec)
         .ok_or_else(|| anyhow::anyhow!("{bvid}: 没有可用的视频流"))?
         .clone();
-    let audio = play.best_audio().cloned();
+    let audio = play.select_audio(*prefer_audio_qn).cloned();
 
     // 名字用实际选中的画质/音质渲染，保证与预览一致
     let vqn = bili_core::VideoQuality::from_qn(video.quality).short_label();
@@ -880,6 +884,7 @@ mod tests {
             base_dir: std::env::temp_dir(),
             prefer_qn: 80,
             prefer_codec: "avc1".into(),
+            prefer_audio_qn: 0,
             on_conflict: "timestamp".into(),
             cover_url: String::new(),
         }

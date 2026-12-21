@@ -66,6 +66,8 @@ pub struct ParseResult {
     pub items: Vec<PlanDto>,
     /// 当前账号可选的画质列表（降序）。
     pub qualities: Vec<QualityDto>,
+    /// 当前账号可选的音质列表（从高到低，qn 供偏好选择）。
+    pub audios: Vec<QualityDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +136,18 @@ async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
             }
         })
         .collect();
+    let audios = play
+        .available_audios()
+        .into_iter()
+        .map(|qn| {
+            let q = bili_core::AudioQuality::from_qn(qn);
+            QualityDto {
+                qn,
+                label: q.label().to_string(),
+                short: q.short_label().to_string(),
+            }
+        })
+        .collect();
 
     Ok(ParseResult {
         season_title: info
@@ -165,6 +179,7 @@ async fn parse_video_impl(bv: &str) -> anyhow::Result<ParseResult> {
             })
             .collect(),
         qualities,
+        audios,
     })
 }
 
@@ -192,6 +207,7 @@ async fn download_start(
     pubdate: i64,
     prefer_qn: i64,
     prefer_codec: String,
+    prefer_audio_qn: i64,
 ) -> Result<u64, String> {
     let kind = match kind.as_str() {
         "multipart" => DownloadKind::MultiPart,
@@ -204,6 +220,11 @@ async fn download_start(
         prefer_codec
     } else {
         cfg.prefer_codec.clone()
+    };
+    let audio_qn = if prefer_audio_qn != 0 {
+        prefer_audio_qn
+    } else {
+        cfg.prefer_audio_qn
     };
 
     let season = if season_title.trim().is_empty() {
@@ -256,6 +277,7 @@ async fn download_start(
         base_dir: out_root(),
         prefer_qn: qn,
         prefer_codec: codec,
+        prefer_audio_qn: audio_qn,
         on_conflict: cfg.on_conflict.clone(),
         cover_url,
     };
@@ -899,8 +921,85 @@ async fn extract_audio_file(input: String, output: String) -> Result<String, Str
     Ok(out.display().to_string())
 }
 
+/// 读取当前进程令牌的完整性级别 RID（Medium = 0x2000，Low = 0x1000）。
+#[cfg(windows)]
+fn process_integrity_rid() -> Option<u32> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len);
+        if len == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let got = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(label.Label.Sid, (count - 1) as u32))
+    }
+}
+
+/// 启动自检（P1-12）：若进程以低完整性级别运行（常见于 exe 从低完整性标签的目录复制/解压而来），
+/// explorer 会被拒绝初始化（ShellExecuteW 返回 5 / 子进程 0xC0000142，「打开目录」无反应）。
+/// 检测到后尝试用 icacls 把 exe 的标签设为 Medium（重启后生效），并记录日志。
+#[cfg(windows)]
+fn ensure_medium_integrity() {
+    const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+    let Some(rid) = process_integrity_rid() else { return };
+    if rid >= SECURITY_MANDATORY_MEDIUM_RID {
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    logging::warn(&format!(
+        "程序以低完整性级别运行（RID={rid:#x}），这会导致「打开目录」无反应；尝试把 {} 的完整性标签设为 Medium",
+        exe.display()
+    ));
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    match std::process::Command::new("icacls")
+        .arg(&exe)
+        .arg("/setintegritylevel")
+        .arg("Medium")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            logging::warn("已把 exe 的完整性标签设为 Medium，重启程序后生效")
+        }
+        Ok(o) => logging::warn(&format!(
+            "设置完整性标签失败: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => logging::warn(&format!("调用 icacls 失败: {e}")),
+    }
+}
+
 fn main() {
     logging::init();
+    #[cfg(windows)]
+    ensure_medium_integrity();
     // 启动时就应用代理与全局下载限速（配置可能来自上次会话）。
     if let Ok((cfg, _)) = Config::load_robust() {
         bili_core::net::set_proxy(&cfg.proxy);

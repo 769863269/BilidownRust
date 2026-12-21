@@ -143,6 +143,18 @@ impl AudioQuality {
             Self::Unknown(_) => "",
         }
     }
+
+    /// 长标签：给设置/下载页的音质下拉用。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Q64 => "64K 流畅",
+            Self::Q132 => "132K 标准",
+            Self::Q192 => "192K 高音质",
+            Self::Dolby => "杜比全景声",
+            Self::HiRes => "Hi-Res 无损 (FLAC)",
+            Self::Unknown(_) => "未知音质",
+        }
+    }
 }
 
 /// 视频编码。

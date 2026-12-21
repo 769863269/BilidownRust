@@ -12,6 +12,7 @@ const CONFIG_KEYS_HINT: Record<string, string> = {
   output_dir: "所有下载保存到这里；留空 = exe 旁的 Downloads",
   prefer_qn: "0 = 跟随登录态自动选择；保存后对新提交的任务生效",
   prefer_codec: "首选编码；选“自动”则取第一个可用候选",
+  prefer_audio_qn: "音质偏好：0 = 自动取最高码率；保存后对新提交的任务生效",
   concurrency: "每个任务的分片并发连接数（1–16），越高越快也越容易被限速",
   file_template: "文件名模板（留空 = 按类型自动命名）",
   folder_template: "子目录模板（留空 = 直接放在保存位置）",
@@ -31,7 +32,7 @@ const CONFIG_KEYS_HINT: Record<string, string> = {
 };
 
 const GROUPS: { title: string; hint?: string; keys: string[] }[] = [
-  { title: "保存位置与画质", keys: ["output_dir", "prefer_qn", "prefer_codec", "concurrency"] },
+  { title: "保存位置与画质", keys: ["output_dir", "prefer_qn", "prefer_codec", "prefer_audio_qn", "concurrency"] },
   { title: "网络与并发", keys: ["queue_concurrency", "speed_limit_kib", "proxy"] },
   { title: "命名与附加文件", keys: ["file_template", "folder_template", "on_conflict", "write_nfo", "save_cover", "save_audio", "save_video_only", "save_danmaku", "save_danmaku_xml", "save_subtitle"] },
   { title: "下载引擎", keys: ["engine", "ffmpeg_path"] },
@@ -47,6 +48,14 @@ const QN_OPTIONS: { value: string; label: string }[] = [
 const CODEC_OPTIONS: { value: string; label: string }[] = [
   { value: "", label: "自动" }, { value: "avc1", label: "H.264 (avc1)" },
   { value: "hev1", label: "H.265 (hev1)" }, { value: "av01", label: "AV1 (av01)" },
+];
+const AUDIO_QN_OPTIONS: { value: string; label: string }[] = [
+  { value: "0", label: "自动（最高码率）" },
+  { value: "30251", label: "Hi-Res 无损 (FLAC)" },
+  { value: "30250", label: "杜比全景声" },
+  { value: "30280", label: "192K 高音质" },
+  { value: "30232", label: "132K 标准" },
+  { value: "30216", label: "64K 流畅" },
 ];
 const CONFLICT_OPTIONS: { value: string; label: string }[] = [
   { value: "timestamp", label: "重名时追加时间戳" }, { value: "overwrite", label: "直接覆盖" },
@@ -64,6 +73,7 @@ const NUMBER_KEYS: Record<string, { min: number; max: number }> = {
 const SELECT_OPTIONS: Record<string, { value: string; label: string }[]> = {
   prefer_qn: QN_OPTIONS,
   prefer_codec: CODEC_OPTIONS,
+  prefer_audio_qn: AUDIO_QN_OPTIONS,
   on_conflict: CONFLICT_OPTIONS,
   engine: ENGINE_OPTIONS,
 };

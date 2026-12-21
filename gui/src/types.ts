@@ -25,6 +25,8 @@ export interface ParseResult {
   truncated: boolean;
   items: PlanDto[];
   qualities: QualityDto[];
+  /** 可选的音质档位（码率/杜比/Hi-Res），按音质从高到低排列 */
+  audios: QualityDto[];
 }
 export interface TaskDto {
   id: number;

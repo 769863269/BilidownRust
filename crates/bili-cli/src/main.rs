@@ -481,7 +481,14 @@ async fn cmd_batch(args: &[String]) -> Result<()> {
         );
         // 预览要显示 `%vqn%`/`%aqn%` 的真实取值，得先探一次 playurl
         let (preview_vqn, preview_aqn) = if dry_run {
-            resolve_preview_labels(&mut client, &plan, cfg.prefer_qn, &cfg.prefer_codec).await
+            resolve_preview_labels(
+                &mut client,
+                &plan,
+                cfg.prefer_qn,
+                &cfg.prefer_codec,
+                cfg.prefer_audio_qn,
+            )
+            .await
         } else {
             (String::new(), String::new())
         };
@@ -512,6 +519,7 @@ async fn cmd_batch(args: &[String]) -> Result<()> {
                 style,
                 prefer_qn: cfg.prefer_qn,
                 prefer_codec: cfg.prefer_codec.clone(),
+                prefer_audio_qn: cfg.prefer_audio_qn,
                 on_conflict: cfg.on_conflict.clone(),
                 up_uid: info.up_uid,
                 up_name: info.up_name.clone(),
@@ -1269,7 +1277,7 @@ async fn cmd_download(args: &[String]) -> Result<()> {
     // 不先解析 playurl 就会渲染成空串，得到 `标题--09` 这种断杠文件名。
     // 只对首个条目探一次（同一视频的画质档位一致），代价是一次 API 调用。
     let (preview_vqn, preview_aqn) =
-        resolve_preview_labels(&mut client, &plan, prefer_qn, &prefer_codec).await;
+        resolve_preview_labels(&mut client, &plan, prefer_qn, &prefer_codec, cfg.prefer_audio_qn).await;
 
     // 命名预览：先让用户看清会落到哪，再决定下不下
     let preview_n = plan.items.len().min(10);
@@ -1317,6 +1325,7 @@ async fn cmd_download(args: &[String]) -> Result<()> {
             style,
             prefer_qn,
             prefer_codec: prefer_codec.clone(),
+            prefer_audio_qn: cfg.prefer_audio_qn,
             on_conflict: cfg.on_conflict.clone(),
             up_uid: info.up_uid,
             up_name: info.up_name.clone(),
@@ -1389,6 +1398,8 @@ struct ItemJob {
     style: NameStyle,
     prefer_qn: i64,
     prefer_codec: String,
+    /// 偏好音质 qn（0 = 自动取最高码率）
+    prefer_audio_qn: i64,
     /// 重名策略：`overwrite` / `timestamp`
     on_conflict: String,
     /// 写下载记录用的元数据（UP 主 uid / 昵称 / 封面）
@@ -1536,6 +1547,7 @@ async fn resolve_preview_labels(
     plan: &bili_core::DownloadPlan,
     prefer_qn: i64,
     prefer_codec: &str,
+    prefer_audio_qn: i64,
 ) -> (String, String) {
     let Some(first) = plan.items.first() else {
         return (String::new(), String::new());
@@ -1548,7 +1560,7 @@ async fn resolve_preview_labels(
         .map(|s| bili_core::VideoQuality::from_qn(s.quality).short_label().to_string())
         .unwrap_or_default();
     let aqn = play
-        .best_audio()
+        .select_audio(prefer_audio_qn)
         .map(|a| bili_core::AudioQuality::from_qn(a.quality).short_label().to_string())
         .unwrap_or_default();
     (vqn, aqn)
@@ -1562,7 +1574,7 @@ async fn download_item_to(
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
 
-    let ItemJob { bvid, cid, base_dir, mut style, prefer_qn, prefer_codec, on_conflict, up_uid, up_name, cover_url } = job;
+    let ItemJob { bvid, cid, base_dir, mut style, prefer_qn, prefer_codec, prefer_audio_qn, on_conflict, up_uid, up_name, cover_url } = job;
     let bvid = bvid.as_str();
 
     let mut client = BiliClient::new_with_fingerprint().await?;
@@ -1596,7 +1608,7 @@ async fn download_item_to(
     let video = play
         .select_video(prefer_qn, &prefer_codec)
         .ok_or_else(|| anyhow!("{bvid}: 没有可用的视频流"))?;
-    let audio = play.best_audio();
+    let audio = play.select_audio(prefer_audio_qn);
 
     // 名字用**实际选中**的画质/音质渲染，保证与预览一致
     let vqn = bili_core::VideoQuality::from_qn(video.quality).short_label();

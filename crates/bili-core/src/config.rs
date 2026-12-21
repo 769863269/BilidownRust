@@ -32,6 +32,9 @@ pub struct Config {
     /// 偏好编码（`avc1` / `hev1` / `av01`），空串表示自动。
     #[serde(default)]
     pub prefer_codec: String,
+    /// 偏好音频音质 qn，0 表示自动（可选最高码率）。
+    #[serde(default)]
+    pub prefer_audio_qn: i64,
     /// 每个任务的下载分片/连接并发上限（1–16）；同时下载的任务数见 `queue_concurrency`。
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
@@ -120,6 +123,7 @@ impl Default for Config {
             login_at: 0,
             prefer_qn: 0,
             prefer_codec: String::new(),
+            prefer_audio_qn: 0,
             concurrency: default_concurrency(),
             queue_concurrency: default_queue_concurrency(),
             speed_limit_kib: default_speed_limit_kib(),
@@ -335,6 +339,13 @@ impl Config {
                 }
                 _ => false,
             },
+            "prefer_audio_qn" => match v.parse::<i64>() {
+                Ok(n) if n >= 0 => {
+                    self.prefer_audio_qn = n;
+                    true
+                }
+                _ => false,
+            },
             "output_dir" => {
                 self.output_dir = v.to_string();
                 true
@@ -408,6 +419,7 @@ impl Config {
             ("proxy", self.proxy.clone()),
             ("prefer_qn", self.prefer_qn.to_string()),
             ("prefer_codec", self.prefer_codec.clone()),
+            ("prefer_audio_qn", self.prefer_audio_qn.to_string()),
             ("output_dir", self.output_dir.clone()),
             ("engine", self.engine.clone()),
             ("ffmpeg_path", self.ffmpeg_path.clone()),
@@ -501,6 +513,9 @@ mod tests {
         assert_eq!(c.speed_limit_kib, 512);
         assert!(c.set_setting("proxy", "http://127.0.0.1:7890"));
         assert_eq!(c.proxy, "http://127.0.0.1:7890");
+        // P1-10：音频音质偏好
+        assert!(c.set_setting("prefer_audio_qn", "30280"));
+        assert_eq!(c.prefer_audio_qn, 30280);
     }
 
     #[test]
@@ -511,6 +526,8 @@ mod tests {
         assert!(!c.set_setting("concurrency", "abc"));
         assert!(!c.set_setting("queue_concurrency", "0"));
         assert!(!c.set_setting("queue_concurrency", "9"));
+        assert!(!c.set_setting("prefer_audio_qn", "-1"));
+        assert!(!c.set_setting("prefer_audio_qn", "abc"));
         assert!(!c.set_setting("speed_limit_kib", "-1"));
         assert!(!c.set_setting("speed_limit_kib", "abc"));
         assert!(!c.set_setting("proxy", "127.0.0.1:7890"));

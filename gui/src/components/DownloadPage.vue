@@ -16,14 +16,24 @@ interface ParsedCard {
   checked: Set<number>;
   preferQn: number;
   preferCodec: string;
+  preferAudioQn: number;
 }
 
 /** 一次最多解析的链接条数，避免误粘贴一大段文本时长时间打接口 */
 const MAX_LINKS = 20;
+/** 合集列表每页条数：大合集（几百集）只渲染当前页，避免一次性铺满 DOM */
+const ITEMS_PAGE_SIZE = 50;
+/** 一次批量提交的并发上限：几百个 invoke 一起发会卡住 WebView 消息队列 */
+const SUBMIT_BATCH = 6;
 
 const bvInput = ref("");
 const parsing = ref(false);
 const submitting = ref(false);
+const submitDone = ref(0);
+const submitTotal = ref(0);
+
+/** 每张卡片当前的选集页码（1 开始），默认第 1 页 */
+const itemPages = ref<Record<number, number>>({});
 const parseErrs = ref<string[]>([]);
 const cards = ref<ParsedCard[]>([]);
 const outputDir = ref<string>("");
@@ -67,6 +77,20 @@ const totalSelected = computed(() =>
   cards.value.reduce((n, c) => n + c.checked.size, 0)
 );
 
+function pageCount(card: ParsedCard) {
+  return Math.max(1, Math.ceil(card.info.items.length / ITEMS_PAGE_SIZE));
+}
+function currentPage(card: ParsedCard) {
+  return Math.min(itemPages.value[card.key] ?? 1, pageCount(card));
+}
+function pagedItems(card: ParsedCard) {
+  const p = currentPage(card);
+  return card.info.items.slice((p - 1) * ITEMS_PAGE_SIZE, p * ITEMS_PAGE_SIZE);
+}
+function goPage(card: ParsedCard, page: number) {
+  itemPages.value = { ...itemPages.value, [card.key]: Math.min(Math.max(1, page), pageCount(card)) };
+}
+
 async function parse() {
   const links = splitInputs(bvInput.value);
   if (links.length === 0) return;
@@ -90,6 +114,7 @@ async function parse() {
           // 默认画质：选不高于当前最优的高清档（有登录时通常是实际最优）
           preferQn: info.qualities[0]?.qn ?? 0,
           preferCodec: "",
+          preferAudioQn: 0,
         });
       } catch (e) {
         errs.push(`${link}: ${e}`);
@@ -122,11 +147,19 @@ async function submitDownloads() {
   }
   if (jobs.length === 0) return;
   submitting.value = true;
+  submitTotal.value = jobs.length;
+  submitDone.value = 0;
   try {
-    // 并行提交，避免大合集逐条等待；每条独立成败
-    const results = await Promise.allSettled(
-      jobs.map(({ card, it }) =>
-        invoke("download_start", {
+    // 有限并发提交：大合集不再一次发几百个 invoke（会卡住 WebView），
+    // 但也不用逐条等待；每条独立成败，最后统一汇总。
+    const failures: { title: string; reason: string }[] = [];
+    let next = 0;
+    const worker = async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        const { card, it } = jobs[i];
+        try {
+          await invoke("download_start", {
           bvid: it.bvid,
           cid: it.cid,
           index: it.index,
@@ -140,15 +173,17 @@ async function submitDownloads() {
           pubdate: card.info.pubdate,
           preferQn: card.preferQn,
           preferCodec: card.preferCodec,
-        }),
-      ),
-    );
-    const failures: { title: string; reason: string }[] = [];
-    results.forEach((r, i) => {
-      if (r.status === "rejected") {
-        failures.push({ title: jobs[i].it.title, reason: String(r.reason) });
+          preferAudioQn: card.preferAudioQn,
+          });
+        } catch (e) {
+          failures.push({ title: it.title, reason: String(e) });
+        } finally {
+          submitDone.value += 1;
+        }
       }
-    });
+    };
+    const workers = Array.from({ length: Math.min(SUBMIT_BATCH, jobs.length) }, () => worker());
+    await Promise.all(workers);
     for (const f of failures.slice(0, 3)) {
       notify(`「${f.title}」提交失败: ${f.reason}`);
     }
@@ -162,6 +197,8 @@ async function submitDownloads() {
     }
   } finally {
     submitting.value = false;
+    submitTotal.value = 0;
+    submitDone.value = 0;
   }
 }
 </script>
@@ -194,7 +231,7 @@ async function submitDownloads() {
       <span class="sub dim">共解析 {{ cards.length }} 条链接，已选 {{ totalSelected }} 项</span>
       <span class="spacer" />
       <button class="primary" :disabled="totalSelected === 0 || submitting" @click="submitDownloads">
-        {{ submitting ? "提交中…" : `下载全部所选（${totalSelected}）` }}
+        {{ submitting ? `提交中 ${submitDone}/${submitTotal}…` : `下载全部所选（${totalSelected}）` }}
       </button>
     </div>
 
@@ -230,6 +267,13 @@ async function submitDownloads() {
             <option value="av01">AV1 (av01)</option>
           </select>
         </label>
+        <label>
+          音质
+          <select v-model.number="card.preferAudioQn">
+            <option :value="0">自动（最高码率）</option>
+            <option v-for="a in card.info.audios" :key="a.qn" :value="a.qn">{{ a.label }}</option>
+          </select>
+        </label>
         <label class="check-all">
           <input type="checkbox" :checked="cardAllChecked(card)" @change="toggleAll(card)" /> 全选
         </label>
@@ -241,12 +285,12 @@ async function submitDownloads() {
           :disabled="cardCheckedCount(card) === 0 || submitting"
           @click="submitDownloads"
         >
-          {{ submitting ? "提交中…" : "下载所选" }}
+          {{ submitting ? `提交中 ${submitDone}/${submitTotal}…` : "下载所选" }}
         </button>
       </div>
 
       <ul class="items">
-        <li v-for="it in card.info.items" :key="it.index">
+        <li v-for="it in pagedItems(card)" :key="it.index">
           <label>
             <input
               type="checkbox"
@@ -259,6 +303,15 @@ async function submitDownloads() {
           </label>
         </li>
       </ul>
+      <div v-if="pageCount(card) > 1" class="row pager">
+        <button class="ghost small" :disabled="currentPage(card) <= 1" @click="goPage(card, currentPage(card) - 1)">上一页</button>
+        <span class="sub dim">
+          第 {{ currentPage(card) }} / {{ pageCount(card) }} 页（每页 {{ ITEMS_PAGE_SIZE }} 项，共 {{ card.info.items.length }} 项）
+        </span>
+        <button class="ghost small" :disabled="currentPage(card) >= pageCount(card)" @click="goPage(card, currentPage(card) + 1)">下一页</button>
+        <span class="spacer" />
+        <button class="ghost small" @click="goPage(card, 1)">回到第 1 页</button>
+      </div>
     </div>
   </section>
 </template>

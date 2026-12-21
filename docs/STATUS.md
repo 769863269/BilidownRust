@@ -1,14 +1,16 @@
-# Bilidown Rust — 当前状态与待办（2026-12-18）
+# Bilidown Rust — 当前状态与待办（2026-12-21）
 
 Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri 重制版。
 纯 Rust workspace（8 crates）+ Vue3/Vite + Tauri 2 GUI，Windows x64 绿色版。
 
 ## ✅ 已完成
 
-### 后端（8 crates，176 单元测试全过，`cargo test --workspace`）
+### 后端（8 crates，177 单元测试全过，`cargo test --workspace`）
 - `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）、
   错误分类 `user_error`（网络/风控/权限/磁盘满/ffmpeg 缺失/视频不存在等 → 面向用户的文案）
-- `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）
+- `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）；
+  DASH 音质档位解析含 FLAC（30251）/杜比（30250）/Hi-Res，`select_audio(prefer_qn)` 支持自动取最高、
+  精确匹配、不存在时取不高于请求的最高档（再不行取最接近的更高档）
 - `bili-content`：弹幕(xml/ass)、CC 字幕转 SRT、封面、NFO、HTTP 流下载
 - `bili-store`：下载历史 jsonl（默认配置目录，回退 exe 同目录；按 vid 去重；同一集重新下载
   更新为最新记录；支持按 vid 移除记录；本地扩展 `file` 字段记录产物路径，导出文件不含该字段）
@@ -23,11 +25,12 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   关键事件均落盘；失败任务保留原始错误链，界面展示分类后的文案
 
 ### GUI（Vue3 + Tauri 2 WebView2，六个页面）
-- 下载页：粘贴 BV/av/短链（多行批量）→ 解析卡片 → 分P/合集列表 → 画质/编码选择 → 下载
+- 下载页：粘贴 BV/av/短链（多行批量）→ 解析卡片 → 分P/合集列表（每页 50 项分页、同时最多 6 个提交并发）
+  → 画质/编码/音质选择（音质按 64K/132K/192K/杜比/Hi-Res 档位，0 = 自动最高）→ 下载
 - 任务页：实时进度、分片/混流阶段进度、暂停/继续/取消/重试/移除记录/打开目录、批量操作、详情展开
 - 账号页：扫码登录 / Cookie 粘贴登录（备用，校验 SESSDATA 后经 nav 确认登录态并保存）/ 登录态显示 / 退出
 - 设置页：配置项分组查看与修改（新增「网络与并发」组：queue_concurrency 1–8、speed_limit_kib 全局总限速
-  KiB/s（0=不限）、proxy 代理地址）、选择目录/文件、更新检查（当前版本 / 检查更新 / 发现新版本时显示更新说明并可打开 Release 下载页）、日志目录
+  KiB/s（0=不限）、proxy 代理地址）、prefer_audio_qn 音质偏好、选择目录/文件、更新检查（当前版本 / 检查更新 / 发现新版本时显示更新说明并可打开 Release 下载页）、日志目录
 - 已下载页：历史列表、关键词搜索（标题/UP/BV/日期）、定位文件（旧记录无文件路径时回退打开目录，
   幂等防连点）、移除记录（不删文件、无确认框）、导出/导入
 - 工具页：手动混流（视频 + 音频 → mp4）、音视频转 MP3（ffmpeg 缺失/补处理的兜底）
@@ -40,6 +43,8 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 - release\BilidownRust-v0.1.0-windows-x64\：bilidown-gui.exe + bili-cli.exe + ffmpeg.exe + README
 - 绿色版验证通过：发布目录直接启动，UI 完整渲染；history.jsonl 落在 exe 同目录（portable 回退）
 - 打包时将 gui exe 设为 Medium 完整性标签（防从低标签目录复制后「打开目录」失败）
+- 启动自检 `ensure_medium_integrity`：进程以低完整性运行（RID < 0x2000）时尝试用 icacls 把自身 exe 设为
+  Medium 并记录警告日志（下次启动生效），兜底手动复制 exe 漏设标签的情况
 
 ### 端到端验证
 - 自动化点击下载多次成功（单P/合集/E01 等，含 1080P 逐级回退、抓包校验）
@@ -62,12 +67,19 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   下载 225.1MB 合集 E01 时任务卡片实测速度 10.3 MB/s（≈ 10 MiB/s），约 32 秒完成，验证全局限速跨分片共享；
   保存后恢复为 0；queue_concurrency 运行时调整有单测覆盖（`set_concurrency_applies_at_runtime`，
   「网络与并发」组渲染与保存均已真机确认）；账号页 Cookie 粘贴 `foo=bar` 被拦截并提示
-  「未找到 SESSDATA：请复制 B 站登录后的完整 Cookie 请求头」。测试产生的下载文件、历史与任务记录已清理。
+   「未找到 SESSDATA：请复制 B 站登录后的完整 Cookie 请求头」。测试产生的下载文件、历史与任务记录已清理。
+- 音质选择（2026-12-21）：下载页卡片新增「音质」下拉（自动最高 / 192K / 132K / 64K，按接口实际可用档位列项），
+  「自动（最高码率）」下 E01（71:52）成品 238,939,373 字节、ffmpeg 探测音频 aac 44.1kHz stereo 约 124 kb/s（192K VBR 均值）；
+  选「64K 流畅」重下同集成品 206,357,142 字节、ffmpeg 探测音频 64 kb/s，证明 `prefer_audio_qn` 生效。
+  设置页同步暴露 `prefer_audio_qn`（默认 0）。测试文件、历史与任务记录已清理。
+- 完整性自检（2026-12-21）：GUI 启动时检测进程完整性级别，低于 Medium 时自动 `icacls /setintegritylevel Medium`
+  并记录日志，避免再次出现低完整性导致「打开目录」无反应。
 
 ## ⚠️ 已知问题 / 待办
 
-1. 登录态画质上限依赖 cookie：未登录只能 480P/360P；大会员画质（4K/HDR/Dolby）未实现完整枚举。
-2. 合集/分P 大列表性能：解析 100+P 的合集时一次返回全部 PlanDto，无分页/懒加载。
+1. 视频画质上限依赖 cookie：未登录只能 480P/360P；大会员视频画质（4K/HDR/杜比视界/8K）已接线但缺大会员账号真机验证。
+   音质选择已实现（`prefer_audio_qn` 设置 + 卡片音质下拉；自动取最高 / 指定档位 / 不存在时回退）。
+2. 合集/分P 大列表：前端已按 50 项分页 + 有限并发提交（一次解析仍返回全部条目，后端分页接口已用 30/页 拉取）。
 3. ffmpeg 220MB 随包：体积大。可选：按需获取 / 静态裁剪 / 精简包。
 4. ~~GUI 错误提示裸文本~~ 已处理（2026-12-18）：失败/异常经 `user_error::classify` 转分类文案 + 原始详情，全量落盘日志（设置 → 日志）。
 5. ~~更新检查占位~~ 已处理（2026-12-18）：更新检查已接入真实仓库 Releases 并暴露到 GUI 设置页与启动静默提示；仓库尚无 Release，后续发布 Release 后即可生效（不做自动覆盖安装）。
@@ -89,5 +101,5 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   `http://localhost:1420`），并在 `gui/` 下 `pnpm run dev`
 - 打包：`tools\package.ps1`（需先杀 bilidown-gui 进程；脚本带 BOM）
 - 手动复制 exe 部署需 `icacls <exe> /setintegritylevel Medium`（否则 explorer 打不开）
-- 测试：`cargo test --workspace`（176 个）
+- 测试：`cargo test --workspace`（177 个）
 - git 陷阱：`src-tauri/gen/`、`*.recovered`、`debug.log`、截图与 release 产物均不入库

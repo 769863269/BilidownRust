@@ -339,6 +339,16 @@ impl BiliClient {
                 audios.push(s);
             }
         }
+        // Hi-Res 无损（FLAC）单独放在 dash.flac.audio 里（部分接口版本）。
+        if let Some(arr) = data["dash"]["flac"]["audio"].as_array() {
+            for a in arr {
+                let mut s = parse_stream(a);
+                if s.quality == 0 {
+                    s.quality = 30251; // Hi-Res 音频 qn
+                }
+                audios.push(s);
+            }
+        }
 
         Ok(PlayUrlResult {
             videos,
@@ -716,6 +726,74 @@ impl PlayUrlResult {
     pub fn best_audio(&self) -> Option<&StreamInfo> {
         self.audios.iter().max_by_key(|a| a.bandwidth)
     }
+
+    /// 按用户偏好选择音频流。
+    ///
+    /// 音质 qn 的数值大小并不代表音质高低（30280=192K 数值上大于 30250=杜比音质），
+    /// 所以这里用显式的档位排序：30216(64K) < 30232(132K) < 30280(192K) < 30250(Dolby) < 30251(HiRes)。
+    ///
+    /// - `prefer_qn <= 0`：自动选码率最高（与 `best_audio` 一致）；
+    /// - 有目标 qn 时优先精确匹配（同 qn 取码率最高）；
+    /// - 目标不可用时退而取「不高于目标」的最高档；再不行取最高（绝不无音频）。
+    pub fn select_audio(&self, prefer_qn: i64) -> Option<&StreamInfo> {
+        fn rank(qn: i64) -> u8 {
+            match qn {
+                30216 => 1,
+                30232 => 2,
+                30280 => 3,
+                30250 => 4,
+                30251 => 5,
+                _ => 0,
+            }
+        }
+        if self.audios.is_empty() {
+            return None;
+        }
+        if prefer_qn <= 0 {
+            return self.best_audio();
+        }
+        if let Some(a) = self.audios.iter().filter(|a| a.quality == prefer_qn).max_by_key(|a| a.bandwidth) {
+            return Some(a);
+        }
+        let target = rank(prefer_qn);
+        if let Some(a) = self
+            .audios
+            .iter()
+            .filter(|a| rank(a.quality) > 0 && rank(a.quality) < target)
+            .max_by_key(|a| (rank(a.quality), a.bandwidth))
+        {
+            return Some(a);
+        }
+        // 请求档及其以下的档位都不可用（例如只要 132K，但源里只有 192K 与杜比）：
+        // 退到最接近的更高档，而不是一步跳到最高档。
+        if let Some(a) = self
+            .audios
+            .iter()
+            .filter(|a| rank(a.quality) > target)
+            .min_by_key(|a| (rank(a.quality), a.bandwidth))
+        {
+            return Some(a);
+        }
+        self.best_audio()
+    }
+
+    /// 可选的音频音质列表（去重、从高到低），供 UI 展示。
+    pub fn available_audios(&self) -> Vec<i64> {
+        fn rank(qn: i64) -> u8 {
+            match qn {
+                30216 => 1,
+                30232 => 2,
+                30280 => 3,
+                30250 => 4,
+                30251 => 5,
+                _ => 0,
+            }
+        }
+        let mut qs: Vec<i64> = self.audios.iter().map(|a| a.quality).collect();
+        qs.sort_unstable_by(|a, b| rank(*b).cmp(&rank(*a)).then(b.cmp(a)));
+        qs.dedup();
+        qs
+    }
 }
 
 /// 从任意 B 站链接中提取 BV 号，并从 BV 解析出 aid。
@@ -905,6 +983,22 @@ mod tests {
     fn best_audio_picks_highest_bandwidth() {
         let r = vip_result();
         assert_eq!(r.best_audio().unwrap().quality, 30250, "杜比音轨码率最高");
+    }
+
+    #[test]
+    fn select_audio_auto_and_by_qn() {
+        let r = vip_result();
+        assert_eq!(r.select_audio(0).unwrap().quality, 30250, "自动 = 最高音质");
+        assert_eq!(r.select_audio(30280).unwrap().quality, 30280, "精确匹配请求音质");
+        assert_eq!(r.select_audio(30232).unwrap().quality, 30280, "请求档与更低档都不存在时，退回最接近的更高档");
+        assert_eq!(r.select_audio(30251).unwrap().quality, 30250, "HiRes 不可用时退回次高");
+        assert_eq!(r.available_audios(), vec![30250, 30280]);
+        let empty = PlayUrlResult {
+            videos: vec![],
+            audios: vec![],
+            support_formats: serde_json::Value::Null,
+        };
+        assert!(empty.select_audio(30280).is_none(), "没有音频流时返回 None");
     }
 
     #[test]
