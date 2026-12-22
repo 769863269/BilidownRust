@@ -180,10 +180,26 @@ export function handleSnapshot(list: TaskDto[]) {
   tasks.value = list;
 }
 
+// 快照推送节流：后端进度事件可能非常密集，合并到 ~100ms 一次，
+// 避免任务列表整页高频重渲染（进度条本身已有 CSS 过渡，看起来仍然连续）。
+let snapTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSnap: TaskDto[] | null = null;
+
+function scheduleSnapshot(list: TaskDto[]) {
+  pendingSnap = list;
+  if (snapTimer) return;
+  snapTimer = setTimeout(() => {
+    snapTimer = null;
+    const next = pendingSnap;
+    pendingSnap = null;
+    if (next) handleSnapshot(next);
+  }, 100);
+}
+
 /** 建立任务推送监听并拉取初始快照。App 挂载时调用一次。 */
 export async function setupTasks() {
   const { listen } = await import("@tauri-apps/api/event");
-  await listen<TaskDto[]>("dl-snap", ev => { handleSnapshot(ev.payload); });
+  await listen<TaskDto[]>("dl-snap", ev => { scheduleSnapshot(ev.payload); });
   handleSnapshot(await invoke<TaskDto[]>("dl_list"));
 }
 

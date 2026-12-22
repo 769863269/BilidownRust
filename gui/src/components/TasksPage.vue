@@ -169,9 +169,6 @@ async function act(id: number, cmd: string, state: string) {
 // ---------- 组级操作（复用单任务命令，逐个调用；逐个任务独立成败，最后汇总提示） ----------
 
 type GroupCmd = "pause" | "resume" | "cancel" | "retry" | "remove";
-const GROUP_CMD_NAME: Record<GroupCmd, string> = {
-  pause: "dl_pause", resume: "dl_resume", cancel: "dl_cancel", retry: "dl_retry", remove: "dl_remove",
-};
 const GROUP_LABEL: Record<GroupCmd, string> = {
   pause: "暂停", resume: "继续", cancel: "取消", retry: "重试", remove: "移除记录",
 };
@@ -190,11 +187,17 @@ async function groupAct(g: TaskGroup, cmd: GroupCmd) {
   if (!list.length) return;
   if (cmd === "cancel" && !confirm(`取消「${g.title}」中 ${list.length} 个下载任务？已下载的分片会保留，可稍后继续。`)) return;
   let ok = 0, fail = 0;
-  for (const t of list) {
-    try {
-      const done = await invoke<boolean>(GROUP_CMD_NAME[cmd], { id: t.id });
-      if (done) ok++; else fail++;
-    } catch { fail++; }
+  try {
+    // 一次 IPC 批量执行（后端只写一次 tasks.json），不再逐个 invoke
+    const res = await invoke<{ ok: number; fail: number }>("dl_batch", {
+      ids: list.map(t => t.id),
+      op: cmd,
+    });
+    ok = res.ok;
+    fail = res.fail;
+  } catch (e) {
+    fail = list.length;
+    notify(`${GROUP_LABEL[cmd]}失败：${e}`);
   }
   const okNote = cmd === "remove"
     ? `已从列表移除 ${ok} 条任务记录（不会删除已下载的文件）`
@@ -288,7 +291,7 @@ function groupOpenDir(g: TaskGroup) {
       <div v-else class="task-group" :class="[entry.g.state, { open: expandedGroups.has(entry.g.key) }]">
         <div class="g-card">
           <div class="g-head">
-            <img v-if="entry.g.cover_url" class="g-cover" :src="entry.g.cover_url" referrerpolicy="no-referrer" />
+            <img v-if="entry.g.cover_url" class="g-cover" :src="entry.g.cover_url" loading="lazy" decoding="async" referrerpolicy="no-referrer" />
             <div class="t-titlewrap">
               <span class="g-title" :title="entry.g.title">{{ entry.g.title }}</span>
               <div class="t-tags">

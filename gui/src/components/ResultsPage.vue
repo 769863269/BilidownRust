@@ -44,7 +44,7 @@ function itemPrefix(card: (typeof cards.value)[number], index: number): string {
 
     <div v-for="card in cards" :key="card.key" class="card">
       <div class="card-head">
-        <img v-if="card.info.cover_url" class="cover" :src="card.info.cover_url" referrerpolicy="no-referrer" />
+        <img v-if="card.info.cover_url" class="cover" :src="card.info.cover_url" loading="lazy" decoding="async" referrerpolicy="no-referrer" />
         <div class="meta">
           <h2 class="title">{{ card.info.title }}</h2>
           <p class="sub">

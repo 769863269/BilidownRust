@@ -5,13 +5,15 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ## ✅ 已完成
 
-### 后端（8 crates，181 单元测试全过，`cargo test --workspace`）
+### 后端（8 crates，183 单元测试全过，`cargo test --workspace`）
 - `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）、
   错误分类 `user_error`（网络/风控/权限/磁盘满/ffmpeg 缺失/视频不存在等 → 面向用户的文案）
 - `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）；
   DASH 音质档位解析含 FLAC（30251）/杜比（30250）/Hi-Res，`select_audio(prefer_qn)` 支持自动取最高、
   精确匹配、不存在时取不高于请求的最高档（再不行取最接近的更高档）
 - `bili-content`：弹幕(xml/ass)、CC 字幕转 SRT、封面、NFO、HTTP 流下载
+- `downloader` / GUI 后端：合集/分P 默认目录模板下自动按合集名建子目录（`group_folder_name`，用户自定义 `folder_template` 时不介入）；组级批量操作 `dl_batch(ids, op)` 一次调用、一次落盘；
+- `bili-api`：WBI key 进程级缓存（30 分钟 TTL），请求遇 -352/-403 时失效重取；
 - `bili-store`：下载历史 jsonl（默认配置目录，回退 exe 同目录；按 vid 去重；同一集重新下载
   更新为最新记录；支持按 vid 移除记录；本地扩展 `file` 字段记录产物路径，导出文件不含该字段）
 - `bili-task`：任务队列与并发、暂停/恢复/取消/重试、状态快照含混流进度；设置项 `queue_concurrency`
@@ -29,7 +31,7 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ### GUI（Vue3 + Tauri 2 WebView2，七个页面）
 - 解析页：粘贴 BV/av/短链（多行批量，支持拖入链接文字）→ 解析成功后自动跳到「解析结果」页；
-  输入与解析结果保存在 `gui/src/parseStore.ts` 的共享状态里，切页不丢失
+  输入与解析结果保存在 `gui/src/parseStore.ts` 的共享状态里，切页不丢失，并写入 localStorage（重启后恢复输入与解析卡片，仅存首屏条目；`parse_id` 失效时翻页自动重解析并保持勾选）
 - 解析结果页：解析卡片 → 分P/合集列表（每页 10 项分页、同时最多 6 个提交并发）→ 画质/编码/音质选择 → 下载。
   画质下拉默认「自动（最高画质）」（哨兵值 -1，后端强制按 auto 取当前登录态可用最高档，忽略设置页 prefer_qn），
   另有「跟随设置」与各可用 qn；音质按 64K/132K/192K/杜比/Hi-Res 档位（0 = 自动最高）
@@ -39,13 +41,14 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 - 账号页：扫码登录 / Cookie 粘贴登录（备用，校验 SESSDATA 后经 nav 确认登录态并保存）/ 登录态显示 / 退出
 - 设置页：配置项分组查看与修改（新增「网络与并发」组：queue_concurrency 1–8、speed_limit_kib 全局总限速
   KiB/s（0=不限）、proxy 代理地址）、prefer_audio_qn 音质偏好、选择目录/文件、更新检查（当前版本 / 检查更新 / 发现新版本时显示更新说明并可打开 Release 下载页）、日志目录
-- 已下载页：历史列表、关键词搜索（标题/UP/BV/日期）、定位文件（旧记录无文件路径时回退打开目录，
+- 已下载页：历史列表（每页 60 条，「加载更多」增量加载）、关键词搜索（标题/UP/BV/日期）、定位文件（旧记录无文件路径时回退打开目录，
   幂等防连点）、移除记录（不删文件、无确认框）、导出/导入
 - 工具页：手动混流（视频 + 音频 → mp4）、音视频转 MP3（ffmpeg 缺失/补处理的兜底）
 - 组件化：App.vue 只留外壳（顶栏 tab + 全局样式 + 通知条）；页面在 `gui/src/components/`
   （ParsePage / ResultsPage / TasksPage / LoginPage / SettingsPage / HistoryPage / ToolsPage），
   共享类型在 `gui/src/types.ts`，工具与全局状态在 `gui/src/shared.ts`，解析/结果两页共享状态在 `gui/src/parseStore.ts`
 - 任务队列持久化到配置目录 `tasks.json`，关窗确认；启动时恢复未完成/暂停的任务
+- 页面切换滚动回顶部，toast 通知、卡片/按钮/输入带过渡动画（尊重系统减少动效设置）；任务快照监听 100ms 节流合并
 
 ### 打包（tools/package.ps1）
 - release\BilidownRust-v0.1.0-windows-x64\：bilidown-gui.exe + bili-cli.exe + ffmpeg.exe + README
@@ -55,6 +58,7 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   Medium 并记录警告日志（下次启动生效），兜底手动复制 exe 漏设标签的情况
 
 ### 端到端验证
+- 体验补强（2026-12-22）：重启后解析输入与结果卡片从 localStorage 恢复（10 集合/99 集均验证），翻至第 2 页时旧 parse_id 过期自动重解析（E11–E20，已选 99/99 保持）；合集任务默认落在 `<保存位置>/<合集名>/` 独立文件夹（E02 228MB、E05 127MB 验证）；任务页组级「暂停全部/继续全部」经 `dl_batch` 一次调用生效并恢复；历史记录 67 条时分页初始 60 条 +「加载更多（已显示 60 / 67）」→ 点击加载到 67 条；Rust 183 + 前端 35 测试全绿
 - 自动化点击下载多次成功（单P/合集/E01 等，含 1080P 逐级回退、抓包校验）
 - 混流进度在任务页实时显示；「打开目录」幂等（连点只开一个窗口）
 - 错误分类与日志真机验证：输出目录不存在时任务卡片显示分类文案+原始详情，日志写入 `[ERROR] …`；
@@ -123,7 +127,7 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ## ⚠️ 已知问题 / 待办
 
-1. 视频画质上限依赖 cookie：未登录只能 480P/360P；大会员视频画质（4K/HDR/杜比视界/8K）已接线但缺大会员账号真机验证。
+1. 视频画质上限依赖 cookie：实测未登录（try_look=1）最高可拿 1080P（qn 80）视频 + 192K AAC 音频；大会员视频画质（4K/HDR/杜比视界/8K）已接线但缺大会员账号真机验证。
    音质选择已实现（`prefer_audio_qn` 设置 + 卡片音质下拉；自动取最高 / 指定档位 / 不存在时回退）。
 2. ~~合集/分P 大列表~~ 已处理（2026-12-21）：后端解析结果按页返回（`parse_video` 第 1 页 + `parse_page` 翻页），
    前端 10 项/页、跨页勾选保持、提交限并发；任务页按 group_id 合并堆叠卡片。剩余：合集分页拉取仍是一次性

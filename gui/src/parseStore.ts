@@ -3,7 +3,7 @@
 // 拆成 module 是为了两个页面（ParsePage / ResultsPage）都能读写同一份数据，
 // 切页时已解析结果不会丢失。
 
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { ParseResult, PlanDto, PlanPageDto } from "./types";
 import { notify } from "./shared";
@@ -50,6 +50,78 @@ export const parseErrs = ref<string[]>([]);
 export const cards = ref<ParsedCard[]>([]);
 export const outputDir = ref<string>("");
 let nextKey = 1;
+
+// ---------- 解析结果持久化（应用重启后自动恢复；后端缓存过期时在翻页/提交时自动重新解析） ----------
+const CARDS_KEY = "bilidown.parse-cards.v1";
+const INPUT_KEY = "bilidown.parse-input.v1";
+
+function persistCards() {
+  try {
+    const data = cards.value.map(c => ({
+      key: c.key,
+      source: c.source,
+      info: c.info,
+      checked: [...c.checked],
+      preferQn: c.preferQn,
+      preferCodec: c.preferCodec,
+      preferAudioQn: c.preferAudioQn,
+    }));
+    localStorage.setItem(CARDS_KEY, JSON.stringify(data));
+  } catch {
+    // 存储不可用（隐私模式）或配额不足：放弃持久化，不影响当前使用
+  }
+}
+
+function restoreCards() {
+  let raw: string | null = null;
+  try { raw = localStorage.getItem(CARDS_KEY); } catch { return; }
+  if (!raw) return;
+  try {
+    const data = JSON.parse(raw);
+    if (!Array.isArray(data)) return;
+    const restored: ParsedCard[] = [];
+    let maxKey = 0;
+    for (const rc of data) {
+      if (!rc || typeof rc.key !== "number" || !rc.info || typeof rc.info.parse_id !== "string") continue;
+      const info = rc.info as ParseResult;
+      const total = Math.max(0, Number(info.total_items) || 0);
+      const checked = new Set<number>(
+        (Array.isArray(rc.checked) ? rc.checked : []).filter(
+          (i: unknown): i is number => typeof i === "number" && Number.isInteger(i) && i >= 1 && i <= total,
+        ),
+      );
+      const firstPage = Number(info.page) || 1;
+      restored.push({
+        key: rc.key,
+        source: String(rc.source ?? ""),
+        info,
+        checked,
+        // 只缓存了第一页；其它页在翻页/提交时按需重新取（后端缓存过期会自动重新解析）
+        pageItems: { [firstPage]: Array.isArray(info.items) ? info.items : [] },
+        loadingPages: {},
+        preferQn: typeof rc.preferQn === "number" ? rc.preferQn : AUTO_QN,
+        preferCodec: String(rc.preferCodec ?? ""),
+        preferAudioQn: Number(rc.preferAudioQn) || 0,
+      });
+      maxKey = Math.max(maxKey, rc.key);
+    }
+    cards.value = restored;
+    nextKey = maxKey + 1;
+  } catch {
+    // 缓存损坏：当作没有，忽略
+  }
+}
+
+restoreCards();
+try {
+  const savedInput = localStorage.getItem(INPUT_KEY);
+  if (savedInput && !bvInput.value) bvInput.value = savedInput;
+} catch { /* ignore */ }
+
+watch(cards, persistCards, { deep: true });
+watch(bvInput, v => {
+  try { localStorage.setItem(INPUT_KEY, v); } catch { /* ignore */ }
+});
 
 export async function loadOutputDir() {
   try {
@@ -111,30 +183,71 @@ export function isPageBusy(card: ParsedCard) {
   return Object.keys(card.loadingPages).length > 0;
 }
 
-/** 确保某一页条目已加载（懒加载 + 去重）；失败时提示并保持空列表。 */
+/**
+ * 重新解析一张卡片（后端解析缓存过期后使用，通常发生在应用重启后恢复的卡片上）。
+ * 会尽量保留仍在新列表范围内的勾选、画质/编码/音质偏好。
+ */
+export async function refreshCard(card: ParsedCard): Promise<boolean> {
+  try {
+    const info = await invoke<ParseResult>("parse_video", { bv: card.source || card.info.bvid });
+    const total = Math.max(0, info.total_items || 0);
+    const keep = new Set<number>();
+    for (const i of card.checked) if (i >= 1 && i <= total) keep.add(i);
+    card.info = info;
+    card.checked = keep;
+    card.pageItems = { [info.page]: info.items };
+    card.loadingPages = {};
+    return true;
+  } catch (e) {
+    notify(`重新解析失败：${e}`);
+    return false;
+  }
+}
+
+/** 确保某一页条目已加载（懒加载 + 去重）；后端缓存过期时自动重新解析后重试一次。 */
 export async function ensurePage(card: ParsedCard, page: number): Promise<boolean> {
   const p = Math.min(Math.max(1, page), pageCount(card));
   if (card.pageItems[p]) return true;
-  const key = `${card.info.parse_id}:${p}`;
-  let pending = pageLoads.get(key);
-  if (!pending) {
-    card.loadingPages = { ...card.loadingPages, [p]: true };
-    pending = invoke<PlanPageDto>("parse_page", { parseId: card.info.parse_id, page: p })
-      .then(res => {
-        card.pageItems = { ...card.pageItems, [res.page]: res.items };
-        if (res.total_items !== card.info.total_items) card.info.total_items = res.total_items;
-      })
-      .catch(e => { notify(`加载第 ${p} 页失败：${e}`); })
-      .finally(() => {
-        pageLoads.delete(key);
-        const next = { ...card.loadingPages };
-        delete next[p];
-        card.loadingPages = next;
-      });
-    pageLoads.set(key, pending);
+  const load = async (target: number): Promise<{ ok: boolean; expired: boolean }> => {
+    const key = `${card.info.parse_id}:${target}`;
+    let pending = pageLoads.get(key);
+    if (!pending) {
+      card.loadingPages = { ...card.loadingPages, [target]: true };
+      pending = invoke<PlanPageDto>("parse_page", { parseId: card.info.parse_id, page: target })
+        .then(res => {
+          card.pageItems = { ...card.pageItems, [res.page]: res.items };
+          if (res.total_items !== card.info.total_items) card.info.total_items = res.total_items;
+        })
+        .finally(() => {
+          pageLoads.delete(key);
+          const next = { ...card.loadingPages };
+          delete next[target];
+          card.loadingPages = next;
+        });
+      pageLoads.set(key, pending);
+    }
+    try {
+      await pending;
+      return { ok: true, expired: false };
+    } catch (e) {
+      return { ok: false, expired: /过期|不存在/.test(String(e)) };
+    }
+  };
+  const first = await load(p);
+  if (first.ok) return true;
+  if (!first.expired) {
+    notify(`加载第 ${p} 页失败，请重试`);
+    return false;
   }
-  await pending;
-  return !!card.pageItems[p];
+  // 后端解析缓存已过期（例如应用重启后恢复的卡片）：重新解析一次再取目标页
+  if (!(await refreshCard(card))) return false;
+  const p2 = Math.min(Math.max(1, page), pageCount(card));
+  const second = await load(p2);
+  if (!second.ok) {
+    notify(`加载第 ${p2} 页失败，请重试`);
+    return false;
+  }
+  return true;
 }
 
 export async function goPage(card: ParsedCard, page: number) {

@@ -9,20 +9,36 @@ import { notify } from "../shared";
 
 const history = ref<HistoryListDto | null>(null);
 const historyLoading = ref(false);
+const loadingMore = ref(false);
 const historyError = ref("");
 const busy = ref<"" | "export" | "import">("");
 const keyword = ref("");
 const removing = ref<Set<string>>(new Set());
+/** 首次只取最近 60 条，底部「加载更多」再增量拉取（最多 500 条，后端历史本身的上限）。 */
+const PAGE_SIZE = 60;
+const pageLimit = ref(PAGE_SIZE);
 
-async function loadHistory() {
-  historyLoading.value = true;
+async function loadHistory(reset = true) {
+  if (reset) pageLimit.value = PAGE_SIZE;
+  if (loadingMore.value) return;
+  const loading = reset || !history.value;
+  if (loading) historyLoading.value = true; else loadingMore.value = true;
   historyError.value = "";
   try {
-    history.value = await invoke<HistoryListDto>("history_list", { limit: 500 });
+    history.value = await invoke<HistoryListDto>("history_list", { limit: pageLimit.value });
   } catch (e) {
-    historyError.value = String(e);
+    if (reset || !history.value) historyError.value = String(e);
     notify(`读取历史失败：${String(e)}`);
-  } finally { historyLoading.value = false; }
+  } finally {
+    historyLoading.value = false;
+    loadingMore.value = false;
+  }
+}
+
+async function loadMore() {
+  if (!history.value || history.value.records.length >= history.value.total) return;
+  pageLimit.value += PAGE_SIZE;
+  await loadHistory(false);
 }
 
 /** 按标题 / UP 主 / BV 号 / 下载日期过滤（不区分大小写）。 */
@@ -73,7 +89,7 @@ async function importHistory() {
     if (typeof selected !== "string" || !selected) return; // 用户取消
     const n = await invoke<number>("history_import", { path: selected });
     notify(`导入完成，新增 ${n} 条记录`, true);
-    await loadHistory();
+    await loadHistory(false);
   } catch (e) { notify(`导入失败：${String(e)}`); }
   finally { busy.value = ""; }
 }
@@ -113,7 +129,7 @@ async function removeRecord(r: RecordDto) {
   try {
     const removed = await invoke<boolean>("history_remove", { vid: r.vid });
     notify(removed ? "已移除历史记录（不会删除已下载的文件）" : "记录不存在（可能已被移除）", true);
-    await loadHistory();
+    await loadHistory(false);
   } catch (e) {
     notify(`移除失败：${String(e)}`);
   } finally {
@@ -135,14 +151,20 @@ defineExpose({ loadHistory });
         type="search"
         placeholder="搜索标题 / UP 主 / BV 号 / 下载日期…"
       />
-      <span v-if="keyword.trim()" class="count">筛选出 {{ filtered.length }} / {{ history?.total ?? 0 }} 条</span>
+      <span v-if="keyword.trim()" class="count">
+        筛选出 {{ filtered.length }} 条
+        <template v-if="history && history.records.length < history.total">
+          （仅在已加载的 {{ history.records.length }} / {{ history.total }} 条中搜索，加载更多可查更早记录）
+        </template>
+        <template v-else> / {{ history?.total ?? 0 }} 条</template>
+      </span>
       <span class="spacer"></span>
       <span class="sub">
         共 {{ history?.total ?? 0 }} 条记录
         <span v-if="history?.path" class="dim" :title="history.path">（{{ history.path }}）</span>
       </span>
       <span class="row">
-        <button :disabled="historyLoading" @click="loadHistory">刷新</button>
+        <button :disabled="historyLoading || loadingMore" @click="loadHistory()">刷新</button>
         <button :disabled="busy !== ''" @click="exportHistory">{{ busy === 'export' ? '导出中…' : '导出…' }}</button>
         <button :disabled="busy !== ''" @click="importHistory">{{ busy === 'import' ? '导入中…' : '导入…' }}</button>
       </span>
@@ -156,7 +178,7 @@ defineExpose({ loadHistory });
     <p v-else-if="!filtered.length" class="empty">没有匹配「{{ keyword.trim() }}」的记录</p>
     <ul v-else class="records">
       <li v-for="r in filtered" :key="r.vid + r.down_date">
-        <img v-if="r.pic" class="r-cover" :src="r.pic" referrerpolicy="no-referrer" />
+        <img v-if="r.pic" class="r-cover" :src="r.pic" loading="lazy" decoding="async" referrerpolicy="no-referrer" />
         <div class="r-meta">
           <p class="r-title" :title="r.title">{{ r.title }}</p>
           <p class="sub dim">{{ r.upname }} · {{ r.down_date }} · {{ r.bv }}</p>
@@ -168,5 +190,13 @@ defineExpose({ loadHistory });
         </div>
       </li>
     </ul>
+    <div v-if="history && history.records.length < history.total" class="row load-more-row">
+      <button :disabled="historyLoading || loadingMore" @click="loadMore">
+        {{ loadingMore ? "加载中…" : `加载更多（已显示 ${history.records.length} / ${history.total}）` }}
+      </button>
+      <span v-if="keyword.trim() && filtered.length === 0 && history.records.length < history.total" class="sub dim">
+        更早的记录尚未加载，可点「加载更多」继续搜索
+      </span>
+    </div>
   </section>
 </template>

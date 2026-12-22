@@ -218,7 +218,7 @@ async fn parse_video_impl(bv: &str, cache: &ParseCache) -> anyhow::Result<ParseR
             // nav 成功即已同步 is_vip
         }
     }
-    client.refresh_wbi_keys().await?;
+    client.ensure_wbi().await?;
     let info = client.get_video_info(&bvid).await?;
 
     // 下载计划：分P 优先，其次合集（分页拉全集），否则单视频（与 CLI/plan.rs 契约一致）
@@ -495,6 +495,26 @@ async fn dl_retry(
 #[tauri::command]
 fn dl_remove(state: tauri::State<'_, Arc<DownloadManager>>, id: u64) -> bool {
     state.remove(id)
+}
+
+/// 批量任务命令的结果：成功生效数 / 未生效数（含状态不允许、id 不存在等）。
+#[derive(Debug, Serialize)]
+pub struct BatchResultDto {
+    pub ok: usize,
+    pub fail: usize,
+}
+
+/// 任务分组卡片的一次性批量命令（`pause` / `resume` / `cancel` / `retry` / `remove`）。
+/// 只做一次 IPC 往返、只写一次 tasks.json；单项独立成败，由调用方汇总提示。
+/// 必须是 async 命令：resume/retry 内部会 tokio::spawn（同步命令会在主线程 panic）。
+#[tauri::command]
+async fn dl_batch(
+    state: tauri::State<'_, Arc<DownloadManager>>,
+    ids: Vec<u64>,
+    op: String,
+) -> Result<BatchResultDto, String> {
+    let (ok, fail) = state.batch(&ids, &op);
+    Ok(BatchResultDto { ok, fail })
 }
 
 // ---------- 账号 ----------
@@ -1220,6 +1240,7 @@ fn main() {
             dl_cancel,
             dl_retry,
             dl_remove,
+            dl_batch,
             login_generate,
             login_poll,
             import_cookie,

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
 use serde_json::Value;
@@ -33,6 +35,16 @@ const FNVAL_ANONYMOUS: u64 = FNVAL_DASH | FNVAL_AV1;
 /// 大会员额外可请求：HDR / 4K / 杜比音频 / 杜比视界 / 8K。
 const FNVAL_VIP_EXTRA: u64 =
     FNVAL_HDR | FNVAL_4K | FNVAL_DOLBY_AUDIO | FNVAL_DOLBY_VISION | FNVAL_8K;
+
+/// 进程级 WBI key 缓存：(keys, 获取时刻)。
+/// WBI key 每天轮换，这里设 30 分钟 TTL；有效期内解析与各下载任务共用同一对 key，
+/// 避免每个任务都请求一次 nav 接口（一次合集下载 50 集时省 50 次请求）。
+static WBI_CACHE: OnceLock<Mutex<Option<(WbiKeys, Instant)>>> = OnceLock::new();
+const WBI_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn wbi_cache() -> &'static Mutex<Option<(WbiKeys, Instant)>> {
+    WBI_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Debug, Clone)]
 pub struct BiliClient {
@@ -131,7 +143,7 @@ impl BiliClient {
         }
     }
 
-    /// 调用 nav 接口刷新 WBI key。
+    /// 调用 nav 接口刷新 WBI key（强制网络请求，并更新进程级缓存）。
     pub async fn refresh_wbi_keys(&mut self) -> Result<WbiKeys> {
         let url = format!("{API_BASE}/x/web-interface/nav");
         let resp = self
@@ -149,13 +161,28 @@ impl BiliClient {
             .ok_or_else(|| BiliError::MissingField("wbi_img.sub_url".into()))?;
         let keys = WbiKeys::from_urls(img_url, sub_url);
         self.wbi = Some(keys.clone());
+        if let Ok(mut guard) = wbi_cache().lock() {
+            *guard = Some((keys.clone(), Instant::now()));
+        }
         Ok(keys)
     }
 
-    async fn ensure_wbi(&mut self) -> Result<WbiKeys> {
+    /// 取可用的 WBI key：本实例内存 → 进程级缓存（30 分钟 TTL）→ 都没有才请求 nav。
+    pub async fn ensure_wbi(&mut self) -> Result<WbiKeys> {
         if let Some(keys) = &self.wbi {
             if keys.is_valid() {
                 return Ok(keys.clone());
+            }
+        }
+        // 先在锁内克隆出来，避免 MutexGuard 跨 await 导致 Future 不是 Send
+        let cached: Option<(WbiKeys, Instant)> = wbi_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(k, at)| (k.clone(), *at)));
+        if let Some((keys, at)) = cached {
+            if keys.is_valid() && at.elapsed() < WBI_TTL {
+                self.wbi = Some(keys.clone());
+                return Ok(keys);
             }
         }
         self.refresh_wbi_keys().await
@@ -183,6 +210,9 @@ impl BiliClient {
             if (code == -352 || code == -403) && attempt == 0 {
                 // key 疑似轮换：作废缓存重取，重签重试一次。
                 self.wbi = None;
+                if let Ok(mut guard) = wbi_cache().lock() {
+                    *guard = None;
+                }
                 keys = self.refresh_wbi_keys().await?;
                 continue;
             }

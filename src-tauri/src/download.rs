@@ -50,6 +50,32 @@ pub fn default_stem_template(kind: DownloadKind) -> &'static str {
     }
 }
 
+/// 合集 / 分P 批量下载时的自动归档文件夹名。
+///
+/// 仅当用户没有配置自定义文件夹模板（`folder_template` 为空，即默认「直接放到保存目录」）时生效：
+/// 以合集名 / 视频标题作为一级文件夹，避免一次下载几十集时文件散落在保存目录根下。
+/// 用户自定义了文件夹模板时按用户模板走，不叠加第二层。
+pub fn group_folder_name(folder_template: &str, group_kind: &str, group_title: &str, vtype: &str) -> Option<String> {
+    if !folder_template.trim().is_empty() {
+        return None;
+    }
+    let is_group = match group_kind {
+        "collection" | "multipart" => true,
+        // 旧版 tasks.json 没有 group_kind：用展示用的类型标签兜底
+        "" => vtype == "合集" || vtype == "分P",
+        _ => false,
+    };
+    if !is_group || group_title.trim().is_empty() {
+        return None;
+    }
+    let name = bili_core::naming::sanitize(group_title.trim());
+    if name.trim().is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 /// GUI 提交的下载任务描述（前端只传轻量参数，此处组装完整上下文）
 ///
 /// 该结构会原样持久化到 tasks.json（见 [`DownloadManager`]），
@@ -351,6 +377,40 @@ impl DownloadManager {
         }
     }
 
+    /// 批量执行同一命令（任务分组卡片的「暂停/继续/取消/重试全部」）。
+    ///
+    /// 返回 `(成功数, 未生效数)`；只持久化一次，避免上百条任务逐条写盘。
+    /// `resume` / `retry` 内部会启动异步下载任务，须在 tokio 运行时上下文中调用（async 命令）。
+    pub fn batch(&self, ids: &[u64], op: &str) -> (usize, usize) {
+        let mut ok = 0usize;
+        let mut fail = 0usize;
+        for &id in ids {
+            let done = match op {
+                "pause" => self.queue.pause(id),
+                "resume" => self.queue.resume(id),
+                "cancel" => self.queue.cancel(id),
+                "retry" => self.queue.retry(id),
+                "remove" => {
+                    let removed = self.queue.remove(id);
+                    if removed {
+                        self.meta.lock().unwrap().remove(&id);
+                    }
+                    removed
+                }
+                _ => false,
+            };
+            if done {
+                ok += 1;
+            } else {
+                fail += 1;
+            }
+        }
+        if ok > 0 {
+            self.persist_now();
+        }
+        (ok, fail)
+    }
+
     /// 未完成任务数：`(正在下载或排队的数量, 已暂停的数量)`。
     pub fn unfinished_counts(&self) -> (usize, usize) {
         let snaps = self.queue.snapshot();
@@ -609,8 +669,8 @@ async fn run_gui_download(
         on_conflict,
         cover_url,
         group_id: _,
-        group_title: _,
-        group_kind: _,
+        group_title,
+        group_kind,
     } = job;
 
     let mut client = BiliClient::new_with_fingerprint().await?;
@@ -620,7 +680,7 @@ async fn run_gui_download(
         // 刷新会员状态：与解析一致，决定 playurl 能否拿到 4K/HDR/杜比
         if let Ok(Some(_nav)) = client.get_nav().await {}
     }
-    client.refresh_wbi_keys().await?;
+    client.ensure_wbi().await?;
 
     // 合集条目来自 seasons_archives_list 接口，该接口不返回 cid（解析阶段恒为 0），
     // 下载时按 bvid 补拉一次 view 拿到真实 cid（与 CLI 的 cid==0 兜底逻辑一致）。
@@ -635,9 +695,12 @@ async fn run_gui_download(
     // 回写真实 cid：任务列表的 CID 字段从「—」变为实际值
     *cid_cell.lock().unwrap() = real_cid;
 
+    // 合集 / 分P：默认配置下自动归到一个以合集名/视频标题命名的子文件夹
+    let effective_folder = group_folder_name(folder, group_kind, group_title, &ctx.vtype)
+        .unwrap_or_else(|| folder.clone());
     let style = NameStyle {
         template: template.clone(),
-        folder: folder.clone(),
+        folder: effective_folder,
         base_dir: base_dir.clone(),
         ctx: NamingContext { cid: real_cid, ..ctx.clone() },
     };
@@ -991,6 +1054,70 @@ mod tests {
         let mgr = DownloadManager::with_tasks_file(path.clone());
         mgr.load_persisted();
         assert!(mgr.snapshot().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn group_folder_only_for_default_folder_template() {
+        // 默认（空）模板：合集/分P 自动用组标题作文件夹
+        assert_eq!(
+            group_folder_name("", "collection", "27考研政治合集", "合集"),
+            Some("27考研政治合集".to_string())
+        );
+        assert_eq!(
+            group_folder_name("", "multipart", "某个视频", "分P"),
+            Some("某个视频".to_string())
+        );
+        // 单视频不建文件夹
+        assert_eq!(group_folder_name("", "single", "某单视频", "单视频"), None);
+        // 组标题为空 / 用户自定义了文件夹模板：不自动叠加
+        assert_eq!(group_folder_name("", "collection", "  ", "合集"), None);
+        assert_eq!(group_folder_name("%upnn%/%season%", "collection", "合集名", "合集"), None);
+        // 旧任务（无 group_kind）：按中文标签兜底
+        assert_eq!(
+            group_folder_name("", "", "旧合集", "合集"),
+            Some("旧合集".to_string())
+        );
+        assert_eq!(group_folder_name("", "", "旧视频", "单视频"), None);
+        // 非法字符会被 sanitize 去掉
+        let name = group_folder_name("", "collection", r#"合集: A/B?"#, "合集").unwrap();
+        assert!(!name.contains('/') && !name.contains(':') && !name.contains('?'), "got {name}");
+    }
+
+    #[test]
+    fn batch_pause_and_remove_many() {
+        let path = temp_tasks_file("batch");
+        let mgr = DownloadManager::with_tasks_file(path.clone());
+        // 先构造两条失败记录（不触发下载任务）
+        let mut job = sample_job();
+        job.group_id = Some("collection:1".into());
+        job.group_title = "合集".into();
+        job.group_kind = "collection".into();
+        let rec = PersistedTask {
+            job,
+            title: "任务".into(),
+            added_at: "2026-01-01 00:00:00".into(),
+            state: "failed".into(),
+            error: Some("x".into()),
+            dest: "D:/out/a.mp4".into(),
+            cid: 1001,
+            downloaded: 0,
+            total: 0,
+        };
+        std::fs::write(&path, serde_json::to_string(&[rec.clone(), rec]).unwrap()).unwrap();
+        mgr.load_persisted();
+        let snaps = mgr.snapshot();
+        assert_eq!(snaps.len(), 2);
+        let ids: Vec<u64> = snaps.iter().map(|s| s.id).collect();
+
+        // 不存在的 id 计入未生效
+        let (ok, fail) = mgr.batch(&[ids[0], 999_999], "remove");
+        assert_eq!((ok, fail), (1, 1));
+        assert_eq!(mgr.snapshot().len(), 1);
+
+        // 未知命令全部未生效，不崩溃
+        let (ok, fail) = mgr.batch(&ids, "nope");
+        assert_eq!((ok, fail), (0, 2));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

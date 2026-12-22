@@ -2,7 +2,7 @@
 // 应用外壳：顶栏 tab 导航 + 页面切换 + 全局通知条。
 // 各页面逻辑在 components/ 下；共享状态与工具在 shared.ts / types.ts。
 
-import { onMounted, ref, watch } from "vue";
+import { nextTick, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import ParsePage from "./components/ParsePage.vue";
 import ResultsPage from "./components/ResultsPage.vue";
@@ -29,10 +29,15 @@ const parsePage = ref<InstanceType<typeof ParsePage> | null>(null);
 const loginPage = ref<InstanceType<typeof LoginPage> | null>(null);
 const settingsPage = ref<InstanceType<typeof SettingsPage> | null>(null);
 const historyPage = ref<InstanceType<typeof HistoryPage> | null>(null);
+const contentEl = ref<HTMLElement | null>(null);
 
 // 切页时按需加载（各页 defineExpose 的加载函数）
 function switchTab(t: TabKey) {
   tab.value = t;
+  // 各页面共用同一个滚动容器：切页后回到顶部，避免从上个页面滚到一半的位置开始看
+  nextTick(() => {
+    if (contentEl.value) contentEl.value.scrollTop = 0;
+  });
   if (t === "settings") settingsPage.value?.loadSettings();
   if (t === "history") historyPage.value?.loadHistory();
   if (t === "login") loginPage.value?.refreshMe();
@@ -86,9 +91,11 @@ watch(tab, t => {
       </button>
     </header>
 
-    <div v-if="notice" :class="['notice', noticeOk ? 'ok' : 'err']">{{ notice }}</div>
+    <Transition name="toast">
+      <div v-if="notice" :class="['notice', noticeOk ? 'ok' : 'err']">{{ notice }}</div>
+    </Transition>
 
-    <main class="content">
+    <main ref="contentEl" class="content">
       <ParsePage v-show="tab === 'parse'" ref="parsePage" @parsed="switchTab('results')" @open-settings="switchTab('settings')" />
       <ResultsPage v-show="tab === 'results'" @submitted="switchTab('tasks')" />
       <TasksPage v-show="tab === 'tasks'" />
@@ -119,6 +126,18 @@ body {
 }
 .brand { font-size: 1.15rem; font-weight: 700; }
 .brand-rust { color: #fb7299; }
+.content > * { animation: page-in 0.22s ease both; }
+@keyframes page-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.topbar { transition: background-color 0.25s ease, border-color 0.25s ease; }
+.toast-enter-active, .toast-leave-active { transition: opacity 0.22s ease, transform 0.22s ease; }
+.toast-enter-from, .toast-leave-to { opacity: 0; transform: translate(-50%, -10px) scale(0.98); }
+@keyframes fade-slide {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .tabs { display: flex; gap: 4px; flex: 1; }
 .tabs button {
   position: relative;
@@ -134,7 +153,7 @@ body {
 .content { flex: 1; overflow-y: auto; padding: 20px 24px 40px; }
 
 .notice {
-  position: fixed; top: 60px; left: 50%; transform: translateX(-50%);
+  position: fixed; top: 60px; left: 50%; transform: translate(-50%, 0) scale(1);
   z-index: 100; max-width: 640px;
   padding: 10px 18px; border-radius: 8px; font-size: 0.9rem;
   box-shadow: 0 4px 16px rgba(0,0,0,0.15);
@@ -146,16 +165,20 @@ body {
 input, select, textarea {
   padding: 9px 12px; border: 1px solid #d0d3dc; border-radius: 8px;
   font-size: 0.95rem; outline: none; background: #fff; color: inherit;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.25s ease, color 0.25s ease;
 }
-input:focus, select:focus, textarea:focus { border-color: #fb7299; }
+input:focus, select:focus, textarea:focus { border-color: #fb7299; box-shadow: 0 0 0 3px rgba(251, 114, 153, 0.15); }
 textarea { font-family: inherit; resize: vertical; }
 .bv-input { flex: 1; }
 button {
   padding: 9px 18px; border: none; border-radius: 8px;
   background: #e6e8ee; color: #2c3e50; font-size: 0.95rem; cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease,
+    opacity 0.16s ease, box-shadow 0.16s ease, transform 0.08s ease;
 }
 button:hover { filter: brightness(0.96); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
+button:active:not(:disabled) { transform: translateY(1px) scale(0.985); }
 button.primary { background: #fb7299; color: #fff; font-weight: 600; }
 button.danger { background: #e74c3c; color: #fff; }
 button.small { padding: 5px 12px; font-size: 0.85rem; }
@@ -169,6 +192,7 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 .card {
   background: #fff; border: 1px solid #e3e6ee; border-radius: 12px;
   padding: 18px 20px; margin-bottom: 16px;
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.2s ease;
 }
 .card-head { display: flex; gap: 16px; margin-bottom: 16px; }
 .cover { width: 180px; height: 113px; object-fit: cover; border-radius: 8px; flex-shrink: 0; }
@@ -202,7 +226,7 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 }
 .items label:hover { background: #fafbfd; }
 .items .loading-row { padding: 8px 4px; font-size: 0.88rem; }
-.items.loading { opacity: 0.55; transition: opacity 0.15s; }
+.items.loading { opacity: 0.55; transition: opacity 0.2s; }
 .idx { color: #fb7299; font-weight: 600; min-width: 36px; font-size: 0.88rem; }
 .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dur { color: #999; font-size: 0.85rem; }
@@ -226,7 +250,9 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 .tasks li {
   background: #fff; border: 1px solid #e3e6ee; border-radius: 10px;
   padding: 12px 16px; margin-bottom: 10px;
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.2s ease, opacity 0.2s ease;
 }
+.tasks li:hover, .records li:hover { box-shadow: 0 3px 10px rgba(0, 0, 0, 0.06); }
 .tasks li.done { opacity: 0.75; }
 .tasks li.failed { border-color: #f5b7b1; }
 .t-head { display: flex; align-items: center; gap: 10px; }
@@ -247,7 +273,7 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
   height: 6px; background: #eef0f4; border-radius: 3px;
   margin: 10px 0 6px; overflow: hidden;
 }
-.fill { height: 100%; background: #fb7299; border-radius: 3px; transition: width 0.3s; }
+.fill { height: 100%; background: #fb7299; border-radius: 3px; transition: width 0.35s linear; }
 .t-sub {
   display: flex; gap: 14px; font-size: 0.85rem; color: #888;
   overflow: hidden; white-space: nowrap;
@@ -286,6 +312,7 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
   display: flex; align-items: center; gap: 14px;
   background: #fff; border: 1px solid #e3e6ee; border-radius: 10px;
   padding: 10px 14px; margin-bottom: 8px;
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.2s ease;
 }
 .r-cover {
   width: 110px; height: 69px; object-fit: cover; border-radius: 6px; flex-shrink: 0;
@@ -352,7 +379,10 @@ button.ghost.danger { color: #c0392b; border-color: #f5b7b1; }
   position: relative; z-index: 2;
   background: #fff; border: 1px solid #e3e6ee; border-radius: 12px;
   padding: 14px 18px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.2s ease, opacity 0.2s ease;
 }
+.task-group .g-card:hover { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08); }
 /* 折叠时的堆叠效果：卡片下方露出两层错位的底边 */
 .task-group:not(.open)::before {
   content: ""; position: absolute; left: 10px; right: 10px; top: 8px; bottom: 4px;
@@ -373,7 +403,11 @@ button.ghost.danger { color: #c0392b; border-color: #f5b7b1; }
 }
 .g-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
 .g-actions button { padding: 5px 12px; font-size: 0.82rem; }
-.g-children { margin-top: 12px; border-top: 1px dashed #e3e6ee; padding-top: 6px; }
+.g-children {
+  margin-top: 12px; border-top: 1px dashed #e3e6ee; padding-top: 6px;
+  animation: fade-slide 0.2s ease both;
+  transition: border-top-color 0.25s ease;
+}
 .t-child { padding: 10px 4px 8px; border-bottom: 1px solid #f5f6fa; }
 .t-child:last-child { border-bottom: none; }
 .t-child.done { opacity: 0.75; }
@@ -442,4 +476,13 @@ body[data-theme="dark"] .task-group:not(.open)::after { background: #1e212a; bor
 body[data-theme="dark"] .g-children { border-top-color: #2e323e; }
 body[data-theme="dark"] .t-child { border-bottom-color: #262a34; }
 body[data-theme="dark"] .t-child.failed .t-title { color: #f5b7b1; }
+
+/* 系统开启「减少动态效果」时：关闭装饰性动画与过渡，保持功能可用 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
 </style>
