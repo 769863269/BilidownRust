@@ -46,6 +46,8 @@ export const submitTotal = ref(0);
 export const itemPages = ref<Record<number, number>>({});
 /** 进行中的分页请求（parse_id:page → Promise），避免同一页重复请求 */
 export const pageLoads = new Map<string, Promise<void>>();
+/** 进行中的「重新解析卡片」请求（根据卡片 key 去重），避免过期重试时重复打接口 */
+const refreshInflight = new Map<number, Promise<boolean>>();
 export const parseErrs = ref<string[]>([]);
 export const cards = ref<ParsedCard[]>([]);
 export const outputDir = ref<string>("");
@@ -188,20 +190,28 @@ export function isPageBusy(card: ParsedCard) {
  * 会尽量保留仍在新列表范围内的勾选、画质/编码/音质偏好。
  */
 export async function refreshCard(card: ParsedCard): Promise<boolean> {
-  try {
-    const info = await invoke<ParseResult>("parse_video", { bv: card.source || card.info.bvid });
-    const total = Math.max(0, info.total_items || 0);
-    const keep = new Set<number>();
-    for (const i of card.checked) if (i >= 1 && i <= total) keep.add(i);
-    card.info = info;
-    card.checked = keep;
-    card.pageItems = { [info.page]: info.items };
-    card.loadingPages = {};
-    return true;
-  } catch (e) {
-    notify(`重新解析失败：${e}`);
-    return false;
-  }
+  const pending = refreshInflight.get(card.key);
+  if (pending) return pending;
+  const task = (async () => {
+    try {
+      const info = await invoke<ParseResult>("parse_video", { bv: card.source || card.info.bvid });
+      const total = Math.max(0, info.total_items || 0);
+      const keep = new Set<number>();
+      for (const i of card.checked) if (i >= 1 && i <= total) keep.add(i);
+      card.info = info;
+      card.checked = keep;
+      card.pageItems = { [info.page]: info.items };
+      card.loadingPages = {};
+      return true;
+    } catch (e) {
+      notify(`重新解析失败：${e}`);
+      return false;
+    } finally {
+      refreshInflight.delete(card.key);
+    }
+  })();
+  refreshInflight.set(card.key, task);
+  return task;
 }
 
 /** 确保某一页条目已加载（懒加载 + 去重）；后端缓存过期时自动重新解析后重试一次。 */
@@ -275,6 +285,8 @@ export function onDropLinks(ev: DragEvent) {
 
 /** 解析输入框里的所有链接，成功的结果写入 cards；返回成功条数。 */
 export async function parseLinks(): Promise<number> {
+  // 正在解析时忽略重复触发，避免连点/重复回车造成同一批链接重复请求接口
+  if (parsing.value) return 0;
   const links = splitInputs(bvInput.value);
   if (links.length === 0) return 0;
   if (links.length > MAX_LINKS) {

@@ -46,6 +46,22 @@ fn wbi_cache() -> &'static Mutex<Option<(WbiKeys, Instant)>> {
     WBI_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// 进程级 nav（登录/会员状态）缓存：(cookie, 账号信息, 获取时刻)。
+/// 同一 Cookie 在 TTL 内复用，避免同一账号的解析/多任务下载反复请求 nav。
+static NAV_CACHE: OnceLock<Mutex<Option<(String, NavInfo, Instant)>>> = OnceLock::new();
+const NAV_TTL: Duration = Duration::from_secs(120);
+
+fn nav_cache() -> &'static Mutex<Option<(String, NavInfo, Instant)>> {
+    NAV_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 登录/退出/Cookie 变化后清空 nav 缓存。
+pub fn clear_nav_cache() {
+    if let Ok(mut guard) = nav_cache().lock() {
+        *guard = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BiliClient {
     http: reqwest::Client,
@@ -88,7 +104,7 @@ impl BiliClient {
     ///
     /// 失败不致命（部分网络环境 spi 不通），只记日志并继续无指纹请求。
     pub async fn acquire_buvid(&mut self) -> Result<bool> {
-        match crate::buvid::Buvid::acquire(&self.http).await {
+        match crate::buvid::Buvid::acquire_cached(&self.http).await {
             Ok(b) => {
                 self.buvid = Some(b);
                 Ok(true)
@@ -146,12 +162,7 @@ impl BiliClient {
     /// 调用 nav 接口刷新 WBI key（强制网络请求，并更新进程级缓存）。
     pub async fn refresh_wbi_keys(&mut self) -> Result<WbiKeys> {
         let url = format!("{API_BASE}/x/web-interface/nav");
-        let resp = self
-            .apply_cookie(self.http.get(&url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: Value = resp.json().await?;
+        let json = self.get_json(&url).await?;
         let data = &json["data"];
         let img_url = data["wbi_img"]["img_url"]
             .as_str()
@@ -188,6 +199,30 @@ impl BiliClient {
         self.refresh_wbi_keys().await
     }
 
+    /// 经过全局 API 闸门发送 GET 并解析 JSON。
+    ///
+    /// 遇到限流/风控信号时闸门会自动冷却，这里再自动重试（最多 2 次），
+    /// 重试前的等待由闸门统一完成。
+    async fn get_json(&self, url: &str) -> Result<Value> {
+        let mut risk_retries = 0u32;
+        loop {
+            let req = self.apply_cookie(self.http.get(url));
+            let resp = crate::gate::send(req).await?;
+            let status = resp.status().as_u16();
+            if crate::gate::note_http_status(status) && risk_retries < 2 {
+                risk_retries += 1;
+                continue;
+            }
+            let resp = resp.error_for_status()?;
+            let json: Value = resp.json().await?;
+            if crate::gate::note_json_risk(&json) && risk_retries < 2 {
+                risk_retries += 1;
+                continue;
+            }
+            return Ok(json);
+        }
+    }
+
     /// WBI 请求通用执行器：签名 → 请求 → 校验 code。
     ///
     /// 收到 `code=-352`（风控校验失败）或 `-403` 时，多半是 WBI key 已轮换
@@ -196,19 +231,30 @@ impl BiliClient {
     /// http.ts 同款恢复路径）。
     async fn wbi_get(&mut self, params: &BTreeMap<String, String>) -> Result<Value> {
         let mut keys = self.ensure_wbi().await?;
-        for attempt in 0..2 {
+        let mut refreshed_wbi = false;
+        let mut risk_retries = 0u32;
+        loop {
             let signed = sign_query(params, &keys, now_secs());
             let path = self.wbi_path.clone();
             let url = format!("{API_BASE}/{path}?{signed}");
-            let resp = self
-                .apply_cookie(self.http.get(&url))
-                .send()
-                .await?
-                .error_for_status()?;
+            let req = self.apply_cookie(self.http.get(&url));
+            let resp = crate::gate::send(req).await?;
+            let status = resp.status().as_u16();
+            if crate::gate::note_http_status(status) && risk_retries < 2 {
+                risk_retries += 1;
+                continue;
+            }
+            let resp = resp.error_for_status()?;
             let json: Value = resp.json().await?;
             let code = json["code"].as_i64().unwrap_or(-1);
-            if (code == -352 || code == -403) && attempt == 0 {
+            if crate::gate::note_json_risk(&json) && risk_retries < 2 {
+                // 风控/限流：闸门已进入全局冷却，重试会自动等待冷却结束
+                risk_retries += 1;
+                continue;
+            }
+            if (code == -352 || code == -403) && !refreshed_wbi {
                 // key 疑似轮换：作废缓存重取，重签重试一次。
+                refreshed_wbi = true;
                 self.wbi = None;
                 if let Ok(mut guard) = wbi_cache().lock() {
                     *guard = None;
@@ -219,18 +265,12 @@ impl BiliClient {
             check_code(&json)?;
             return Ok(json);
         }
-        unreachable!("循环内必 return 或 continue 一次后退出");
     }
 
     /// 调用 x/web-interface/view 获取视频基本信息（含分 P 与合集）。
     pub async fn get_video_info(&self, bvid: &str) -> Result<VideoInfo> {
         let url = format!("{API_BASE}/x/web-interface/view?bvid={bvid}");
-        let resp = self
-            .apply_cookie(self.http.get(&url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: Value = resp.json().await?;
+        let json = self.get_json(&url).await?;
         check_code(&json)?;
         let data = &json["data"];
 
@@ -294,12 +334,7 @@ impl BiliClient {
             let url = format!(
                 "{API_BASE}/x/polymer/web-space/seasons_archives_list?mid={mid}&season_id={season_id}&sort_reverse=false&page_num={page}&page_size=30"
             );
-            let resp = self
-                .apply_cookie(self.http.get(&url))
-                .send()
-                .await?
-                .error_for_status()?;
-            let json: Value = resp.json().await?;
+            let json = self.get_json(&url).await?;
             check_code(&json)?;
             let data = &json["data"];
 
@@ -403,13 +438,25 @@ impl BiliClient {
     ///
     /// 未登录时接口返回 `code=-101`，此处不视为错误，而是返回 `None`。
     pub async fn get_nav(&mut self) -> Result<Option<NavInfo>> {
+        // 同一 Cookie 在 TTL 内复用最近一次 nav 结果，避免过度调用。
+        if !self.cookie.is_empty() {
+            let cached = nav_cache().lock().ok().and_then(|g| {
+                g.as_ref().and_then(|(c, nav, at)| {
+                    if c == &self.cookie && at.elapsed() < NAV_TTL {
+                        Some(nav.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(nav) = cached {
+                self.logged_in = true;
+                self.is_vip = nav.is_vip;
+                return Ok(Some(nav));
+            }
+        }
         let url = format!("{API_BASE}/x/web-interface/nav");
-        let resp = self
-            .apply_cookie(self.http.get(&url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: Value = resp.json().await?;
+        let json = self.get_json(&url).await?;
         let code = json["code"].as_i64().unwrap_or(-1);
         if code == -101 {
             // 账号未登录
@@ -429,14 +476,20 @@ impl BiliClient {
         // vipStatus=1 且 vipType>0 才算有效大会员
         self.is_vip = vip_status == 1 && vip_type > 0;
         self.logged_in = true;
-        Ok(Some(NavInfo {
+        let info = NavInfo {
             mid: data["mid"].as_u64().unwrap_or(0),
             uname: data["uname"].as_str().unwrap_or("").to_string(),
             is_vip: self.is_vip,
             vip_type,
             level: data["level_info"]["current_level"].as_i64().unwrap_or(0),
             coins: data["money"].as_f64().unwrap_or(0.0),
-        }))
+        };
+        if !self.cookie.is_empty() {
+            if let Ok(mut guard) = nav_cache().lock() {
+                *guard = Some((self.cookie.clone(), info.clone(), Instant::now()));
+            }
+        }
+        Ok(Some(info))
     }
 
     /// 调用 `x/player/wbi/v2` 获取 CC 字幕列表（需 WBI 签名 + 登录 Cookie）。
@@ -470,12 +523,7 @@ impl BiliClient {
     /// 获取视频标签（`x/tag/archive/tags`）。
     pub async fn get_tags(&self, bvid: &str) -> Result<Vec<String>> {
         let url = format!("{API_BASE}/x/tag/archive/tags?bvid={bvid}");
-        let resp = self
-            .apply_cookie(self.http.get(&url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: Value = resp.json().await?;
+        let json = self.get_json(&url).await?;
         // 标签接口失败（如视频无标签/被限制）时不视为致命错误。
         let mut tags = Vec::new();
         if let Some(arr) = json["data"].as_array() {
@@ -501,12 +549,7 @@ impl BiliClient {
     /// 返回 `Ok(None)` 表示接口通了但字段缺失（新账号档案未生成），不是错误。
     pub async fn get_jointime(&mut self) -> Result<Option<u64>> {
         let url = "https://member.bilibili.com/x2/creative/h5/calendar/event?ts=0";
-        let resp = self
-            .apply_cookie(self.http.get(url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: Value = resp.json().await?;
+        let json = self.get_json(url).await?;
         let code = json["code"].as_i64().unwrap_or(-1);
         if code == -101 {
             self.logged_in = false;
@@ -524,12 +567,7 @@ impl BiliClient {
     /// （隐私收紧），此时返回 `Ok((name, 0))`，由调用方决定怎么提示。
     pub async fn get_jointime_of_uid(&self, uid: u64) -> Result<(String, u64)> {
         let url = format!("{API_BASE}/x/space/acc/info?mid={uid}");
-        let resp = self
-            .apply_cookie(self.http.get(&url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: Value = resp.json().await?;
+        let json = self.get_json(&url).await?;
         check_code(&json)?;
         let name = json["data"]["name"].as_str().unwrap_or("?").to_string();
         let jointime = json["data"]["jointime"].as_u64().unwrap_or(0);

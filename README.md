@@ -224,7 +224,10 @@ bili-cli mix v.m4s a.m4s              # 手动混流，默认输出 <视频名>-
 GUI 与 CLI 共用同一份 `config.json` / `history.jsonl`，位置规则与下文一致。
 前端源码在 `gui/`，Tauri 后端（Rust 命令）在 `src-tauri/`。
 顶栏右侧可切换浅色/深色主题（浏览器 localStorage 持久化）。页面切换带进入动画与滚动回顶部，卡片/按钮/输入带过渡效果，并遵守 prefers-reduced-motion。
-后端性能：WBI key 进程级缓存 30 分钟（遇 -352/-403 失效重取）；任务快照事件 100ms 节流合并；解析卡片 localStorage 持久化。
+后端性能与防限流：所有 B 站 API 请求（解析/取流/登录校验/指纹）共享进程级请求闸门——最小间隔 250ms、最多 4 个并发在途；
+遇到限流/风控信号（业务码 -412/-509/-799 或 HTTP 412/429/503）自动进入全局冷却（5s 起步、连续触发指数退避、上限 60s）并在冷却后自动重试；
+WBI key 缓存 30 分钟（遇 -352/-403 失效重取）、游客指纹（buvid/ticket）缓存不超过 12 小时（ticket 到期前 5 分钟刷新）、nav 登录/会员状态按 Cookie 缓存 120 秒（登录/退出/导入 Cookie 时清空）；
+前端的解析与重新解析请求均做防重入/去重。任务快照事件 100ms 节流合并；解析卡片 localStorage 持久化。
 前端改动后需先在 `gui/` 下执行 `pnpm build`（Tauri 以 `gui/dist` 为资源目录），
 再 `cargo build --release -p bilidown-gui`。
 
@@ -278,7 +281,7 @@ ffmpeg）。GUI 可在「设置 → 命名与附加文件」调整这些开关�
 
 ```bash
 cargo build --workspace
-cargo test --workspace        # Rust 183 项测试
+cargo test --workspace        # Rust 188 项测试
 cd gui && pnpm test           # 前端 vitest 35 项测试（shared 工具/状态文案/提示条/快照迁移/任务分组/分页页码）
 cd gui && pnpm build          # vue-tsc + vite
 cargo test -p bili-core

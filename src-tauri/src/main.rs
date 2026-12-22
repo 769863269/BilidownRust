@@ -563,6 +563,7 @@ async fn login_poll(key: String) -> Result<LoginPollDto, String> {
             let mut cfg = Config::load_robust().map_err(|e| fail("保存登录配置", e))?.0;
             cfg.set_login(&cookie, mid);
             cfg.save_robust().map_err(|e| fail("保存登录配置", e))?;
+            bili_api::clear_nav_cache();
             // 顺手校验一次并拿昵称（失败不影响登录结果）
             let mut client = BiliClient::new().map_err(|e| format!("{e:#}"))?;
             client.set_cookie(&cookie);
@@ -650,6 +651,7 @@ fn logout() -> Result<(), String> {
     let (mut cfg, path) = Config::load_robust().map_err(|e| fail("退出登录", e))?;
     cfg.clear_login();
     cfg.save_to(&path).map_err(|e| fail("退出登录", e))?;
+    bili_api::clear_nav_cache();
     Ok(())
 }
 
@@ -687,6 +689,7 @@ fn normalize_cookie_text(raw: &str) -> Result<String, String> {
 #[tauri::command]
 async fn import_cookie(cookie: String) -> Result<MeDto, String> {
     let normalized = normalize_cookie_text(&cookie)?;
+    bili_api::clear_nav_cache();
     let mut client = BiliClient::new().map_err(|e| fail_display("导入 Cookie", e))?;
     client.set_cookie(normalized.clone());
     match client.get_nav().await.map_err(|e| fail_display("校验 Cookie", e))? {

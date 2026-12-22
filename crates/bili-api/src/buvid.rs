@@ -15,11 +15,31 @@ use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde_json::json;
 use sha2::Sha256;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// GenWebTicket 的固定签名密钥（bilibili-API-collect 公开值）。
 const TICKET_SECRET: &[u8] = b"XgwSnGZ1p";
 /// bili_ticket 缓存 3 天（毫秒时间戳口径，与官方 web 端一致）。
 const TICKET_TTL_MS: i64 = 3 * 24 * 3600 * 1000;
+/// 进程级指纹缓存最长 12 小时（buvid 本身长期稳定，ticket 临近过期时提前刷新）。
+const BUVID_CACHE_MAX_AGE: Duration = Duration::from_secs(12 * 3600);
+/// ticket 到期前 5 分钟即视为需要刷新。
+const TICKET_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
+
+static BUVID_CACHE: OnceLock<Mutex<Option<(Buvid, Instant)>>> = OnceLock::new();
+
+fn buvid_cache() -> &'static Mutex<Option<(Buvid, Instant)>> {
+    BUVID_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 判断缓存里的指纹是否仍然可用（不访问网络）。
+fn is_cache_fresh(b: &Buvid, at: Instant, now_ms: i64) -> bool {
+    at.elapsed() < BUVID_CACHE_MAX_AGE
+        && !b.buvid3.is_empty()
+        && !b.bili_ticket.is_empty()
+        && now_ms.saturating_add(TICKET_REFRESH_MARGIN_MS) < b.ticket_expires_ms
+}
 
 /// 一次完整的游客指纹：服务端签发 + 本地生成。
 #[derive(Debug, Clone, Default)]
@@ -39,6 +59,26 @@ pub struct Buvid {
 }
 
 impl Buvid {
+    /// 取进程级缓存的游客指纹：有效期内直接复用（不再请求 spi / GenWebTicket /
+    /// ExClimbWuzhi），过期后重新获取并更新缓存。避免每次 new_with_fingerprint()
+    /// 都触发 4 次接口调用。
+    pub async fn acquire_cached(http: &reqwest::Client) -> Result<Self> {
+        let cached = buvid_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        if let Some((b, at)) = cached {
+            if is_cache_fresh(&b, at, now_ms()) {
+                return Ok(b);
+            }
+        }
+        let b = Self::acquire(http).await?;
+        if let Ok(mut guard) = buvid_cache().lock() {
+            *guard = Some((b.clone(), Instant::now()));
+        }
+        Ok(b)
+    }
+
     /// 完整链路：spi → 本地指纹 → bili_ticket → ExClimbWuzhi。
     pub async fn acquire(http: &reqwest::Client) -> Result<Self> {
         // spi 失败时本地生成 infoc UUID 兜底（Bili23 同款降级路径）。
@@ -97,10 +137,10 @@ impl Buvid {
 
 /// 步骤 1：spi 签发 buvid3/buvid4。
 async fn spi(http: &reqwest::Client) -> Result<(String, String)> {
-    let resp = http
+    let req = http
         .post("https://api.bilibili.com/x/frontend/finger/spi")
-        .json(&json!({}))
-        .send()
+        .json(&json!({}));
+    let resp = crate::gate::send(req)
         .await
         .context("spi 请求失败")?;
     let json: serde_json::Value = resp.json().await?;
@@ -123,7 +163,7 @@ async fn gen_web_ticket(http: &reqwest::Client) -> Result<(String, i64)> {
     mac.update(payload.as_bytes());
     let hexsign = hex::encode(mac.finalize().into_bytes());
 
-    let resp = http
+    let req = http
         .post("https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket")
         .query(&[
             ("key_id", "ec02"),
@@ -131,8 +171,8 @@ async fn gen_web_ticket(http: &reqwest::Client) -> Result<(String, i64)> {
             ("context[ts]", &ts.to_string()),
             ("csrf", ""),
         ])
-        .json(&json!({}))
-        .send()
+        .json(&json!({}));
+    let resp = crate::gate::send(req)
         .await
         .context("GenWebTicket 请求失败")?;
     let json: serde_json::Value = resp.json().await?;
@@ -163,11 +203,11 @@ async fn ex_climb_wuzhi(http: &reqwest::Client, b: &Buvid) -> Result<()> {
             "x-cookies": {},
         }
     });
-    let resp = http
+    let req = http
         .post("https://api.bilibili.com/x/internal/gaia-gateway/ExClimbWuzhi")
         .header("content-type", "application/json")
-        .json(&payload)
-        .send()
+        .json(&payload);
+    let resp = crate::gate::send(req)
         .await
         .context("ExClimbWuzhi 请求失败")?;
     let json: serde_json::Value = resp.json().await?;
@@ -285,5 +325,28 @@ mod tests {
         let out = hex::encode(mac.finalize().into_bytes());
         assert_eq!(out.len(), 64);
         assert!(out.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn cache_freshness_checks_ttl_ticket_and_margin() {
+        let valid = Buvid {
+            buvid3: "b3".into(),
+            buvid4: "b4".into(),
+            buvid_fp: "fp".into(),
+            bili_ticket: "tk".into(),
+            ticket_expires_ms: 2_000_000,
+            b_lsid: "x".into(),
+        };
+        let now = Instant::now();
+        assert!(is_cache_fresh(&valid, now, 1_000_000));
+        // ticket 已到期（剩余不足 5 分钟缓冲）
+        assert!(!is_cache_fresh(&valid, now, 1_700_000));
+        // 空票 / 空 buvid3 不可用
+        let mut no_ticket = valid.clone();
+        no_ticket.bili_ticket.clear();
+        assert!(!is_cache_fresh(&no_ticket, now, 1_000_000));
+        let mut no_b3 = valid.clone();
+        no_b3.buvid3.clear();
+        assert!(!is_cache_fresh(&no_b3, now, 1_000_000));
     }
 }
