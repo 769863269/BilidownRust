@@ -5,7 +5,7 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 
 ## ✅ 已完成
 
-### 后端（8 crates，179 单元测试全过，`cargo test --workspace`）
+### 后端（8 crates，181 单元测试全过，`cargo test --workspace`）
 - `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）、
   错误分类 `user_error`（网络/风控/权限/磁盘满/ffmpeg 缺失/视频不存在等 → 面向用户的文案）
 - `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）；
@@ -112,6 +112,14 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   设置页每行的「保存」按钮（统一使用顶部「保存全部修改（N）」，删除 saveSetting 单键保存入口）。
   保留的是不同作用域的按钮：任务页组级「暂停全部/继续全部/取消全部/重试失败/打开目录/移除记录」作用于整组，
   子任务按钮只作用于该条；设置页「重试」与「重新读取」分别只在错误/无数据状态出现。
+- 细节复查修复（2026-12-22）：解析全部失败时保留上一次的解析卡片（不再先清空）；
+  解析结果卡片新增「移除卡片」按钮，列表序号按类型显示 E01（合集）/ P01（分P）/ 单视频不显示序号；
+  卡片类型优先使用后端 group_kind，中文标签仅作兜底；`ParseCache::page` 读取时也校验 30 分钟 TTL；
+  `notify()` 改用序号判断过期，连续相同文案不会被旧定时器提前清掉；`handleSnapshot` 清理已移除任务的状态记录；
+  切任务页 `dl_list` 失败静默处理（不再产生未处理 Promise 拒绝）；任务页展开组在组消失时自动收起、
+  终端任务文案「用时/进度」改「进度」、未确定输出路径文案改「尚未确定（排队/下载中）」；
+  设置保存部分失败时把失败项的草稿值放回输入框；禁用按钮光标由 wait 改 not-allowed；
+  账号页轮询加代号防重复轮询链、退出登录后清掉旧二维码；删除遗留调试示例 `src-tauri/examples/wv2_probe.rs`（消除 3 条编译告警）。
 
 ## ⚠️ 已知问题 / 待办
 
@@ -141,5 +149,5 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   `http://localhost:1420`），并在 `gui/` 下 `pnpm run dev`
 - 打包：`tools\package.ps1`（需先杀 bilidown-gui 进程；脚本带 BOM）
 - 手动复制 exe 部署需 `icacls <exe> /setintegritylevel Medium`（否则 explorer 打不开）
-- 测试：`cargo test --workspace`（179 个）；前端 `cd gui && pnpm test`（vitest 35 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移/任务分组聚合/分页页码）
+- 测试：`cargo test --workspace`（181 个）；前端 `cd gui && pnpm test`（vitest 35 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移/任务分组聚合/分页页码）
 - git 陷阱：`src-tauri/gen/`、`*.recovered`、`debug.log`、截图与 release 产物均不入库

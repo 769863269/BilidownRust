@@ -95,6 +95,9 @@ watch(tasks, list => {
   const alive = new Set(list.map(t => t.id));
   const nextExp = new Set([...expanded.value].filter(id => alive.has(id)));
   if (nextExp.size !== expanded.value.size) expanded.value = nextExp;
+  const aliveGroups = new Set(list.map(t => (t.group_id ? `g:${t.group_id}` : `t:${t.id}`)));
+  const nextGroups = new Set([...expandedGroups.value].filter(k => aliveGroups.has(k)));
+  if (nextGroups.size !== expandedGroups.value.size) expandedGroups.value = nextGroups;
 });
 
 // ---------- 组卡片汇总展示 ----------
@@ -236,7 +239,7 @@ function groupOpenDir(g: TaskGroup) {
                 <span v-if="t.kind" class="tag kind">{{ t.kind }}</span>
                 <span v-if="t.prefer_qn" class="tag">画质 {{ qnLabel(t.prefer_qn) }}</span>
                 <span class="tag">编码 {{ codecLabel(t.prefer_codec) }}</span>
-                <span v-if="isTerminal(t.state)" class="tag">用时/进度 {{ pct(t) }}%</span>
+                <span v-if="isTerminal(t.state)" class="tag">进度 {{ pct(t) }}%</span>
               </div>
             </div>
             <span :class="['badge', t.state]">
@@ -266,7 +269,7 @@ function groupOpenDir(g: TaskGroup) {
             <div><span class="dim">BV 号</span><code>{{ t.bvid || "—" }}</code></div>
             <div><span class="dim">CID</span><code>{{ t.cid || "—" }}</code></div>
             <div><span class="dim">类型</span><code>{{ t.kind || "—" }}</code></div>
-            <div class="wide"><span class="dim">输出路径</span><code>{{ t.dest === "." ? "下载中（尚未确定）" : t.dest }}</code></div>
+            <div class="wide"><span class="dim">输出路径</span><code>{{ t.dest === "." ? "尚未确定（排队/下载中）" : t.dest }}</code></div>
           </div>
 
           <div class="t-actions">
@@ -364,7 +367,7 @@ function groupOpenDir(g: TaskGroup) {
                 <div><span class="dim">BV 号</span><code>{{ t.bvid || "—" }}</code></div>
                 <div><span class="dim">CID</span><code>{{ t.cid || "—" }}</code></div>
                 <div><span class="dim">类型</span><code>{{ t.kind || "—" }}</code></div>
-                <div class="wide"><span class="dim">输出路径</span><code>{{ t.dest === "." ? "下载中（尚未确定）" : t.dest }}</code></div>
+                <div class="wide"><span class="dim">输出路径</span><code>{{ t.dest === "." ? "尚未确定（排队/下载中）" : t.dest }}</code></div>
               </div>
 
               <div class="t-actions">

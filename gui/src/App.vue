@@ -58,7 +58,8 @@ onMounted(async () => {
 // dl-snap 事件驱动推送后终态应在毫秒级送达，这里仅防事件监听建立前的竞态。
 watch(tab, t => {
   if (t === "tasks") {
-    try { invoke("dl_list").then(s => { tasks.value = s as TaskDto[]; }); } catch { /* 忽略 */ }
+    // 失败静默（事件推送仍会更新任务列表），但必须处理拒绝，避免未处理的 Promise 异常
+    invoke<TaskDto[]>("dl_list").then(s => { tasks.value = s; }).catch(() => { /* 忽略 */ });
   }
 });
 </script>
@@ -154,7 +155,7 @@ button {
   background: #e6e8ee; color: #2c3e50; font-size: 0.95rem; cursor: pointer;
 }
 button:hover { filter: brightness(0.96); }
-button:disabled { opacity: 0.5; cursor: wait; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.primary { background: #fb7299; color: #fff; font-weight: 600; }
 button.danger { background: #e74c3c; color: #fff; }
 button.small { padding: 5px 12px; font-size: 0.85rem; }
@@ -172,6 +173,7 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 .card-head { display: flex; gap: 16px; margin-bottom: 16px; }
 .cover { width: 180px; height: 113px; object-fit: cover; border-radius: 8px; flex-shrink: 0; }
 .meta { min-width: 0; }
+.remove-card { margin-left: auto; align-self: flex-start; flex-shrink: 0; }
 .title { font-size: 1.15rem; margin: 0 0 6px; line-height: 1.4; }
 
 /* 下载页 */

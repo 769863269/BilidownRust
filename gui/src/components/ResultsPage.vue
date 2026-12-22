@@ -4,8 +4,8 @@
 
 import { fmtDur, fmtTime, pageList } from "../shared";
 import {
-  AUTO_QN, cardAllChecked, cardCheckedCount, cards, currentPage, goPage,
-  isPageLoading, pagedItems, pageCount, pageSize, submitDone, submitDownloads,
+  AUTO_QN, cardAllChecked, cardCheckedCount, cardKind, cards, currentPage, goPage,
+  isPageLoading, pagedItems, pageCount, pageSize, removeCard, submitDone, submitDownloads,
   submitTotal, submitting, toggleAll, toggleItem, totalSelected,
 } from "../parseStore";
 
@@ -14,6 +14,13 @@ const emit = defineEmits<{ submitted: [] }>();
 async function onSubmit() {
   const ok = await submitDownloads();
   if (ok > 0) emit("submitted");
+}
+
+/** 分P 列表用「P01」，合集用「E01」，单视频不加序号 */
+function itemPrefix(card: (typeof cards.value)[number], index: number): string {
+  const n = String(index).padStart(2, "0");
+  const kind = cardKind(card);
+  return kind === "multipart" ? `P${n}` : kind === "collection" ? `E${n}` : "";
 }
 </script>
 
@@ -48,6 +55,7 @@ async function onSubmit() {
           </p>
           <p class="sub dim">{{ card.info.bvid }}</p>
         </div>
+        <button class="ghost small remove-card" title="只从这个列表移除，不影响已提交的下载任务" @click="removeCard(card.key)">移除卡片</button>
       </div>
 
       <div class="opts">
@@ -91,7 +99,7 @@ async function onSubmit() {
               :checked="card.checked.has(it.index)"
               @change="toggleItem(card, it.index)"
             />
-            <span class="idx">E{{ String(it.index).padStart(2, "0") }}</span>
+            <span v-if="itemPrefix(card, it.index)" class="idx">{{ itemPrefix(card, it.index) }}</span>
             <span class="name">{{ it.title }}</span>
             <span class="dur">{{ fmtDur(it.duration) }}</span>
           </label>

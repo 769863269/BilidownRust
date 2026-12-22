@@ -170,13 +170,14 @@ export async function parseLinks(): Promise<number> {
   }
   parsing.value = true;
   parseErrs.value = [];
-  cards.value = [];
+  // 先把新结果攒起来：全部失败时保留上一次的解析结果，避免一次手误把旧卡片清空
+  const nextCards: ParsedCard[] = [];
   const errs: string[] = [];
   try {
     for (const link of links) {
       try {
         const info = await invoke<ParseResult>("parse_video", { bv: link });
-        cards.value.push({
+        nextCards.push({
           key: nextKey++,
           source: link,
           info,
@@ -194,13 +195,15 @@ export async function parseLinks(): Promise<number> {
       }
     }
     parseErrs.value = errs;
+    if (nextCards.length > 0) cards.value = nextCards;
     if (links.length > 1) {
       notify(
-        `解析成功 ${cards.value.length} 条${errs.length ? `，失败 ${errs.length} 条` : ""}`,
+        `解析成功 ${nextCards.length} 条${errs.length ? `，失败 ${errs.length} 条` : ""}` +
+          (nextCards.length === 0 ? "（保留上次的解析结果）" : ""),
         errs.length === 0,
       );
     }
-    return cards.value.length;
+    return nextCards.length;
   } finally {
     parsing.value = false;
   }
@@ -208,6 +211,23 @@ export async function parseLinks(): Promise<number> {
 
 export function kindOf(label: string) {
   return label === "分P" ? "multipart" : label === "合集" ? "collection" : "single";
+}
+
+/** 卡片对应的下载类型：优先用后端给的 group_kind，缺失时再从中文标签兜底映射 */
+export function cardKind(card: ParsedCard): string {
+  const gk = card.info.group_kind || "";
+  if (gk === "multipart" || gk === "collection" || gk === "single") return gk;
+  return kindOf(card.info.kind_label);
+}
+
+/** 从结果列表移除一张解析卡片（不影响已提交的下载任务） */
+export function removeCard(key: number) {
+  cards.value = cards.value.filter(c => c.key !== key);
+  if (key in itemPages.value) {
+    const next = { ...itemPages.value };
+    delete next[key];
+    itemPages.value = next;
+  }
 }
 
 /** 提交所有卡片里勾选的条目，返回成功提交的任务数（0 = 没有可提交或全部失败）。 */
@@ -250,7 +270,7 @@ export async function submitDownloads(): Promise<number> {
             bvid: it.bvid,
             cid: it.cid,
             index: it.index,
-            kind: kindOf(card.info.kind_label),
+            kind: cardKind(card),
             videoTitle: card.info.title,
             seasonTitle: card.info.season_title,
             itemTitle: it.title,

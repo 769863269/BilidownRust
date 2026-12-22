@@ -95,7 +95,13 @@ impl ParseCache {
         if page == 0 {
             return Err("页码从 1 开始".to_string());
         }
-        let map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap();
+        // 读取时也要校验 TTL：只在 insert 时清理的话，用户一直不解析新内容时
+        // 旧计划不会被清理，过期后仍能翻页成功，和提示「30 分钟内有效」不一致。
+        if map.get(id).is_some_and(|p| p.created.elapsed() >= PLAN_CACHE_TTL) {
+            map.remove(id);
+            return Err("解析结果已过期或不存在，请重新解析".to_string());
+        }
         let plan = map
             .get(id)
             .ok_or_else(|| "解析结果已过期或不存在，请重新解析".to_string())?;
@@ -1322,5 +1328,37 @@ mod qn_tests {
         assert_eq!(resolve_prefer_qn(0, 80), 80);
         assert_eq!(resolve_prefer_qn(0, 0), 0);
         assert_eq!(resolve_prefer_qn(64, 80), 64);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn expired_plan_is_rejected_on_read() {
+        let cache = ParseCache::default();
+        {
+            let mut map = cache.inner.lock().unwrap();
+            map.insert(
+                "old".to_string(),
+                CachedPlan { created: Instant::now() - PLAN_CACHE_TTL - Duration::from_secs(1), items: vec![] },
+            );
+        }
+        let err = cache.page("old", 1).unwrap_err();
+        assert!(err.contains("过期"), "expired plan should be rejected, got {err}");
+        assert!(cache.inner.lock().unwrap().get("old").is_none(), "expired entry should be dropped");
+    }
+
+    #[test]
+    fn fresh_plan_pages_and_out_of_range_is_empty() {
+        let cache = ParseCache::default();
+        let id = cache.insert(vec![]);
+        let page = cache.page(&id, 1).unwrap();
+        assert_eq!(page.total_items, 0);
+        assert!(page.items.is_empty());
+        assert_eq!(cache.page(&id, 2).unwrap().items.len(), 0);
+        assert!(cache.page("missing", 1).unwrap_err().contains("过期或不存在"));
+        assert_eq!(cache.page(&id, 0).unwrap_err(), "页码从 1 开始");
     }
 }

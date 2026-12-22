@@ -12,6 +12,7 @@ const me = ref<MeDto | null>(null);
 const cookieText = ref("");
 const importing = ref(false);
 let pollTimer: number | null = null;
+let pollGen = 0;
 
 async function refreshMe() {
   try { me.value = await invoke<MeDto>("whoami"); } catch (e) { notify(String(e)); }
@@ -19,14 +20,20 @@ async function refreshMe() {
 
 async function startLogin() {
   stopPoll();
+  const gen = pollGen;
   loginState.value = "waiting";
   qr.value = null;
   try {
-    qr.value = await invoke<QrDto>("login_generate");
+    const next = await invoke<QrDto>("login_generate");
+    // 生成期间用户又点了刷新：旧请求结果直接丢弃
+    if (gen !== pollGen) return;
+    qr.value = next;
     const poll = async () => {
-      if (!qr.value) return;
+      if (gen !== pollGen) return;
       try {
-        const st = await invoke<LoginPollDto>("login_poll", { key: qr.value.key });
+        const st = await invoke<LoginPollDto>("login_poll", { key: next.key });
+        // 等待返回期间用户可能已经刷新/重新生成二维码：旧轮询直接丢弃，避免两条轮询链并存
+        if (gen !== pollGen) return;
         if (st.state === "success") {
           loginState.value = "success";
           stopPoll();
@@ -40,17 +47,20 @@ async function startLogin() {
           pollTimer = window.setTimeout(poll, 2000);
         }
       } catch (e) {
+        if (gen !== pollGen) return;
         notify(String(e));
         stopPoll();
       }
     };
     poll();
   } catch (e) {
+    if (gen !== pollGen) return;
     loginState.value = "idle";
     notify(String(e));
   }
 }
 function stopPoll() {
+  pollGen += 1;
   if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
 }
 onUnmounted(stopPoll);
@@ -59,6 +69,9 @@ async function logout() {
   try {
     await invoke("logout");
     await refreshMe();
+    // 退出后不保留登录成功前的旧二维码
+    qr.value = null;
+    loginState.value = "idle";
     notify("已退出登录", true);
   } catch (e) { notify(String(e)); }
 }

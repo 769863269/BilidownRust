@@ -155,17 +155,21 @@ async function saveKeys(keys: string[]) {
   if (keys.length === 0) return;
   saving.value = true;
   const failed: string[] = [];
+  const failedDrafts: Record<string, string> = {};
   for (const key of keys) {
     const v = drafts.value[key] ?? "";
     try {
       await invoke("set_setting", { key, value: v });
     } catch (e) {
       failed.push(`${key}：${String(e)}`);
+      failedDrafts[key] = v;
     }
   }
   saving.value = false;
   await loadSettings();
   if (failed.length) {
+    // 重载后把保存失败的草稿值放回去，方便用户直接重试（不用重新填写）
+    drafts.value = { ...drafts.value, ...failedDrafts };
     notify(`部分设置保存失败：${failed.join("；")}`);
   } else {
     notify(`已保存 ${keys.length} 项设置`, true);

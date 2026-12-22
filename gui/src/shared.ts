@@ -30,11 +30,14 @@ export function fmtTime(ts: number): string {
 
 export const notice = ref("");
 export const noticeOk = ref(false);
+let noticeSeq = 0;
 
 export function notify(msg: string, ok = false) {
+  const seq = ++noticeSeq;
   notice.value = msg;
   noticeOk.value = ok;
-  setTimeout(() => { if (notice.value === msg) notice.value = ""; }, 5000);
+  // 用序号判断而不是比较文案：连续出现相同文案时，旧定时器不会把新通知提前清掉
+  setTimeout(() => { if (noticeSeq === seq) notice.value = ""; }, 5000);
 }
 
 // ---------- 任务状态助手（下载页 / 任务页共用） ----------
@@ -168,6 +171,11 @@ export function handleSnapshot(list: TaskDto[]) {
       else if (t.state === "failed") notify(`下载失败：${t.title}${t.error ? ` — ${t.error}` : ""}`);
     }
     lastStates.set(t.id, t.state);
+  }
+  // 清掉已不在列表里的任务记录（被移除/任务队列重建），避免 Map 无限增长
+  const alive = new Set(list.map(t => t.id));
+  for (const id of [...lastStates.keys()]) {
+    if (!alive.has(id)) lastStates.delete(id);
   }
   tasks.value = list;
 }
