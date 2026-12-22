@@ -326,6 +326,20 @@ async fn parse_video_impl(bv: &str, cache: &ParseCache) -> anyhow::Result<ParseR
 
 // ---------- 下载 ----------
 
+/// 解析界面传入的画质偏好：
+/// - `< 0`：界面选了「自动（最高画质）」→ 强制 0（由 bili-api select_video 按当前登录态取最高）；
+/// - `0`：「跟随设置」→ 使用设置页的 `prefer_qn`；
+/// - `> 0`：指定画质 qn。
+fn resolve_prefer_qn(prefer_qn: i64, config_qn: i64) -> i64 {
+    if prefer_qn < 0 {
+        0
+    } else if prefer_qn != 0 {
+        prefer_qn
+    } else {
+        config_qn
+    }
+}
+
 /// 提交下载：一条计划项一个任务。
 ///
 /// 命名上下文的取值语义与 CLI `naming_ctx` 一致：
@@ -362,7 +376,7 @@ async fn download_start(
         _ => DownloadKind::Single,
     };
     let (cfg, _) = Config::load_robust().unwrap_or_default();
-    let qn = if prefer_qn != 0 { prefer_qn } else { cfg.prefer_qn };
+    let qn = resolve_prefer_qn(prefer_qn, cfg.prefer_qn);
     let codec = if !prefer_codec.is_empty() {
         prefer_codec
     } else {
@@ -1290,5 +1304,23 @@ mod cookie_tests {
     #[test]
     fn cookie_requires_sessdata() {
         assert!(normalize_cookie_text("bili_jct=xyz").is_err());
+    }
+}
+
+#[cfg(test)]
+mod qn_tests {
+    use super::resolve_prefer_qn;
+
+    #[test]
+    fn auto_highest_ignores_config_quality() {
+        assert_eq!(resolve_prefer_qn(-1, 80), 0);
+        assert_eq!(resolve_prefer_qn(-1, 0), 0);
+    }
+
+    #[test]
+    fn follow_settings_and_explicit_qn() {
+        assert_eq!(resolve_prefer_qn(0, 80), 80);
+        assert_eq!(resolve_prefer_qn(0, 0), 0);
+        assert_eq!(resolve_prefer_qn(64, 80), 64);
     }
 }

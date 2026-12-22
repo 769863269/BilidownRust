@@ -1,0 +1,293 @@
+// 解析 / 解析结果两页共享的状态与逻辑：
+// 解析输入、解析卡片（含分页缓存、勾选、画质/编码/音质选择）、批量提交下载。
+// 拆成 module 是为了两个页面（ParsePage / ResultsPage）都能读写同一份数据，
+// 切页时已解析结果不会丢失。
+
+import { computed, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import type { ParseResult, PlanDto, PlanPageDto } from "./types";
+import { notify } from "./shared";
+
+export interface ParsedCard {
+  key: number;
+  /** 用户输入的原始链接/编号 */
+  source: string;
+  info: ParseResult;
+  checked: Set<number>;
+  /** 已从后端取到的页（页码 → 条目），按需懒加载 */
+  pageItems: Record<number, PlanDto[]>;
+  /** 正在加载的页（用于显示"加载中…"） */
+  loadingPages: Record<number, boolean>;
+  preferQn: number;
+  preferCodec: string;
+  preferAudioQn: number;
+}
+
+/** 一次最多解析的链接条数，避免误粘贴一大段文本时长时间打接口 */
+export const MAX_LINKS = 20;
+/** 默认每页条数（后端 parse_page 返回的 page_size 优先） */
+export const ITEMS_PAGE_SIZE = 10;
+/** 一次批量提交的并发上限：几百个 invoke 一起发会卡住 WebView 消息队列 */
+export const SUBMIT_BATCH = 6;
+/**
+ * 画质下拉里的「自动（最高画质）」哨兵值：
+ * 后端收到负数时强制按 auto 选最高画质，不读取设置页的 prefer_qn。
+ * （0 仍保留给「跟随设置」）
+ */
+export const AUTO_QN = -1;
+
+export const bvInput = ref("");
+export const parsing = ref(false);
+export const submitting = ref(false);
+export const submitDone = ref(0);
+export const submitTotal = ref(0);
+
+/** 每张卡片当前的选集页码（1 开始），默认第 1 页 */
+export const itemPages = ref<Record<number, number>>({});
+/** 进行中的分页请求（parse_id:page → Promise），避免同一页重复请求 */
+export const pageLoads = new Map<string, Promise<void>>();
+export const parseErrs = ref<string[]>([]);
+export const cards = ref<ParsedCard[]>([]);
+export const outputDir = ref<string>("");
+let nextKey = 1;
+
+export async function loadOutputDir() {
+  try {
+    const s = await invoke<{ items: { key: string; value: string }[] }>("get_settings");
+    outputDir.value = s.items.find(i => i.key === "output_dir")?.value ?? "";
+  } catch { /* 读取失败时保留旧值，不打扰用户 */ }
+}
+
+/** 把输入拆成链接列表：按空白/逗号/分号分隔，去重并保持顺序 */
+export function splitInputs(raw: string): string[] {
+  const parts = raw.split(/[\s,，;；]+/).map(s => s.trim()).filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const p of parts) {
+    if (!seen.has(p)) { seen.add(p); out.push(p); }
+  }
+  return out;
+}
+
+export function pageSize(card: ParsedCard) {
+  return card.info.page_size || ITEMS_PAGE_SIZE;
+}
+export function cardTotal(card: ParsedCard) {
+  return card.info.total_items || 0;
+}
+export function cardAllChecked(card: ParsedCard) {
+  const total = cardTotal(card);
+  return total > 0 && card.checked.size >= total;
+}
+export function cardCheckedCount(card: ParsedCard) {
+  return card.checked.size;
+}
+export function toggleAll(card: ParsedCard) {
+  if (cardAllChecked(card)) card.checked.clear();
+  else for (let i = 1; i <= cardTotal(card); i++) card.checked.add(i);
+}
+export function toggleItem(card: ParsedCard, index: number) {
+  if (card.checked.has(index)) card.checked.delete(index);
+  else card.checked.add(index);
+}
+export const totalSelected = computed(() =>
+  cards.value.reduce((n, c) => n + c.checked.size, 0)
+);
+
+export function pageCount(card: ParsedCard) {
+  return Math.max(1, Math.ceil(cardTotal(card) / pageSize(card)));
+}
+export function currentPage(card: ParsedCard) {
+  return Math.min(itemPages.value[card.key] ?? 1, pageCount(card));
+}
+export function pagedItems(card: ParsedCard) {
+  const p = currentPage(card);
+  return card.pageItems[p] ?? [];
+}
+export function isPageLoading(card: ParsedCard) {
+  return isPageBusy(card);
+}
+export function isPageBusy(card: ParsedCard) {
+  return Object.keys(card.loadingPages).length > 0;
+}
+
+/** 确保某一页条目已加载（懒加载 + 去重）；失败时提示并保持空列表。 */
+export async function ensurePage(card: ParsedCard, page: number): Promise<boolean> {
+  const p = Math.min(Math.max(1, page), pageCount(card));
+  if (card.pageItems[p]) return true;
+  const key = `${card.info.parse_id}:${p}`;
+  let pending = pageLoads.get(key);
+  if (!pending) {
+    card.loadingPages = { ...card.loadingPages, [p]: true };
+    pending = invoke<PlanPageDto>("parse_page", { parseId: card.info.parse_id, page: p })
+      .then(res => {
+        card.pageItems = { ...card.pageItems, [res.page]: res.items };
+        if (res.total_items !== card.info.total_items) card.info.total_items = res.total_items;
+      })
+      .catch(e => { notify(`加载第 ${p} 页失败：${e}`); })
+      .finally(() => {
+        pageLoads.delete(key);
+        const next = { ...card.loadingPages };
+        delete next[p];
+        card.loadingPages = next;
+      });
+    pageLoads.set(key, pending);
+  }
+  await pending;
+  return !!card.pageItems[p];
+}
+
+export async function goPage(card: ParsedCard, page: number) {
+  const p = Math.min(Math.max(1, page), pageCount(card));
+  if (p === currentPage(card) || isPageBusy(card)) return;
+  // 先加载再翻页：加载失败时停留在当前页，避免列表闪成空白
+  if (await ensurePage(card, p)) {
+    itemPages.value = { ...itemPages.value, [card.key]: p };
+  }
+}
+
+/** 支持把链接文本（含 b23.tv / BV / av）直接拖进输入框；多行保留。 */
+export function onDropLinks(ev: DragEvent) {
+  const dt = ev.dataTransfer;
+  if (!dt) return;
+  const text = (dt.getData("text/uri-list") || dt.getData("text/plain") || "").trim();
+  if (!text) return;
+  // uri-list 可能带 # 注释行，过滤掉
+  const links = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith("#"));
+  if (!links.length) return;
+  const cur = bvInput.value.trim();
+  bvInput.value = cur ? `${cur}\n${links.join("\n")}` : links.join("\n");
+  notify(`已从拖拽添加 ${links.length} 条链接`, true);
+}
+
+/** 解析输入框里的所有链接，成功的结果写入 cards；返回成功条数。 */
+export async function parseLinks(): Promise<number> {
+  const links = splitInputs(bvInput.value);
+  if (links.length === 0) return 0;
+  if (links.length > MAX_LINKS) {
+    parseErrs.value = [`一次最多解析 ${MAX_LINKS} 条链接（本次输入 ${links.length} 条）`];
+    return 0;
+  }
+  parsing.value = true;
+  parseErrs.value = [];
+  cards.value = [];
+  const errs: string[] = [];
+  try {
+    for (const link of links) {
+      try {
+        const info = await invoke<ParseResult>("parse_video", { bv: link });
+        cards.value.push({
+          key: nextKey++,
+          source: link,
+          info,
+          // 默认全选（按总条目数构造序号；未加载的页在提交时按需取）
+          checked: new Set(Array.from({ length: info.total_items }, (_, i) => i + 1)),
+          pageItems: { [info.page]: info.items },
+          loadingPages: {},
+          // 默认「自动（最高画质）」：由后端按当前登录态可用画质取最高
+          preferQn: AUTO_QN,
+          preferCodec: "",
+          preferAudioQn: 0,
+        });
+      } catch (e) {
+        errs.push(`${link}: ${e}`);
+      }
+    }
+    parseErrs.value = errs;
+    if (links.length > 1) {
+      notify(
+        `解析成功 ${cards.value.length} 条${errs.length ? `，失败 ${errs.length} 条` : ""}`,
+        errs.length === 0,
+      );
+    }
+    return cards.value.length;
+  } finally {
+    parsing.value = false;
+  }
+}
+
+export function kindOf(label: string) {
+  return label === "分P" ? "multipart" : label === "合集" ? "collection" : "single";
+}
+
+/** 提交所有卡片里勾选的条目，返回成功提交的任务数（0 = 没有可提交或全部失败）。 */
+export async function submitDownloads(): Promise<number> {
+  if (submitting.value) return 0;
+  // 收集所有卡片里勾选的条目：只加载包含勾选项的页
+  const jobs: { card: ParsedCard; it: PlanDto }[] = [];
+  let expected = 0;
+  for (const card of cards.value) {
+    if (!card.checked.size) continue;
+    expected += card.checked.size;
+    const size = pageSize(card);
+    const pages = new Set<number>();
+    for (const idx of card.checked) pages.add(Math.floor((idx - 1) / size) + 1);
+    for (const p of pages) await ensurePage(card, p);
+    for (const idx of card.checked) {
+      const p = Math.floor((idx - 1) / size) + 1;
+      const it = (card.pageItems[p] ?? []).find(x => x.index === idx);
+      if (it) jobs.push({ card, it });
+    }
+  }
+  if (expected > jobs.length) {
+    notify(`有 ${expected - jobs.length} 项条目数据未加载成功，已跳过`);
+  }
+  if (jobs.length === 0) return 0;
+  submitting.value = true;
+  submitTotal.value = jobs.length;
+  submitDone.value = 0;
+  try {
+    // 有限并发提交：大合集不再一次发几百个 invoke（会卡住 WebView），
+    // 但也不用逐条等待；每条独立成败，最后统一汇总。
+    const failures: { title: string; reason: string }[] = [];
+    let next = 0;
+    const worker = async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        const { card, it } = jobs[i];
+        try {
+          await invoke("download_start", {
+            bvid: it.bvid,
+            cid: it.cid,
+            index: it.index,
+            kind: kindOf(card.info.kind_label),
+            videoTitle: card.info.title,
+            seasonTitle: card.info.season_title,
+            itemTitle: it.title,
+            upName: card.info.up_name,
+            upUid: card.info.up_uid,
+            coverUrl: card.info.cover_url,
+            pubdate: card.info.pubdate,
+            preferQn: card.preferQn,
+            preferCodec: card.preferCodec,
+            preferAudioQn: card.preferAudioQn,
+            groupId: card.info.group_id,
+            groupTitle: card.info.group_title,
+            groupKind: card.info.group_kind,
+          });
+        } catch (e) {
+          failures.push({ title: it.title, reason: String(e) });
+        } finally {
+          submitDone.value += 1;
+        }
+      }
+    };
+    const workers = Array.from({ length: Math.min(SUBMIT_BATCH, jobs.length) }, () => worker());
+    await Promise.all(workers);
+    for (const f of failures.slice(0, 3)) {
+      notify(`「${f.title}」提交失败: ${f.reason}`);
+    }
+    if (failures.length > 3) {
+      notify(`另有 ${failures.length - 3} 个任务提交失败（同上，详见任务列表）`);
+    }
+    const ok = jobs.length - failures.length;
+    if (ok > 0) {
+      notify(`已提交 ${ok} 个下载任务${failures.length ? `，${failures.length} 个失败` : ""}`, true);
+    }
+    return ok;
+  } finally {
+    submitting.value = false;
+    submitTotal.value = 0;
+    submitDone.value = 0;
+  }
+}

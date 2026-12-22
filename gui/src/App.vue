@@ -4,17 +4,19 @@
 
 import { onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import DownloadPage from "./components/DownloadPage.vue";
+import ParsePage from "./components/ParsePage.vue";
+import ResultsPage from "./components/ResultsPage.vue";
 import TasksPage from "./components/TasksPage.vue";
 import LoginPage from "./components/LoginPage.vue";
 import SettingsPage from "./components/SettingsPage.vue";
 import HistoryPage from "./components/HistoryPage.vue";
 import ToolsPage from "./components/ToolsPage.vue";
 import { notify, notice, noticeOk, setupTasks, tasks } from "./shared";
+import { cards } from "./parseStore";
 import type { TaskDto, UpdateInfo } from "./types";
 import type { TabKey } from "./types";
 
-const tab = ref<TabKey>("download");
+const tab = ref<TabKey>("parse");
 // 主题：浅色 / 深色，保存在 localStorage，随界面生效。
 const theme = ref<"light" | "dark">(localStorage.getItem("theme") === "dark" ? "dark" : "light");
 function applyTheme() {
@@ -23,7 +25,7 @@ function applyTheme() {
 }
 function toggleTheme() { theme.value = theme.value === "dark" ? "light" : "dark"; }
 watch(theme, applyTheme);
-const downloadPage = ref<InstanceType<typeof DownloadPage> | null>(null);
+const parsePage = ref<InstanceType<typeof ParsePage> | null>(null);
 const loginPage = ref<InstanceType<typeof LoginPage> | null>(null);
 const settingsPage = ref<InstanceType<typeof SettingsPage> | null>(null);
 const historyPage = ref<InstanceType<typeof HistoryPage> | null>(null);
@@ -34,7 +36,7 @@ function switchTab(t: TabKey) {
   if (t === "settings") settingsPage.value?.loadSettings();
   if (t === "history") historyPage.value?.loadHistory();
   if (t === "login") loginPage.value?.refreshMe();
-  if (t === "download") downloadPage.value?.loadOutputDir();
+  if (t === "parse") parsePage.value?.loadOutputDir();
 }
 
 onMounted(async () => {
@@ -66,7 +68,10 @@ watch(tab, t => {
     <header class="topbar">
       <div class="brand">Bilidown <span class="brand-rust">Rust</span></div>
       <nav class="tabs">
-        <button :class="{ active: tab === 'download' }" @click="switchTab('download')">下载</button>
+        <button :class="{ active: tab === 'parse' }" @click="switchTab('parse')">解析</button>
+        <button :class="{ active: tab === 'results' }" @click="switchTab('results')">
+          解析结果<span v-if="cards.length > 0" class="dot" />
+        </button>
         <button :class="{ active: tab === 'tasks' }" @click="switchTab('tasks')">
           任务<span v-if="tasks.some(t => t.state === 'running' || t.state === 'queued')" class="dot" />
         </button>
@@ -83,7 +88,8 @@ watch(tab, t => {
     <div v-if="notice" :class="['notice', noticeOk ? 'ok' : 'err']">{{ notice }}</div>
 
     <main class="content">
-      <DownloadPage v-show="tab === 'download'" ref="downloadPage" @submitted="switchTab('tasks')" @open-settings="switchTab('settings')" />
+      <ParsePage v-show="tab === 'parse'" ref="parsePage" @parsed="switchTab('results')" @open-settings="switchTab('settings')" />
+      <ResultsPage v-show="tab === 'results'" @submitted="switchTab('tasks')" @open-settings="switchTab('settings')" @go-parse="switchTab('parse')" />
       <TasksPage v-show="tab === 'tasks'" />
       <LoginPage v-show="tab === 'login'" ref="loginPage" />
       <SettingsPage v-show="tab === 'settings'" ref="settingsPage" />
@@ -136,11 +142,12 @@ body {
 .notice.ok { background: #e8f8f0; color: #1e8449; border: 1px solid #a9dfbf; }
 
 .row { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; }
-input, select {
+input, select, textarea {
   padding: 9px 12px; border: 1px solid #d0d3dc; border-radius: 8px;
   font-size: 0.95rem; outline: none; background: #fff; color: inherit;
 }
-input:focus, select:focus { border-color: #fb7299; }
+input:focus, select:focus, textarea:focus { border-color: #fb7299; }
+textarea { font-family: inherit; resize: vertical; }
 .bv-input { flex: 1; }
 button {
   padding: 9px 18px; border: none; border-radius: 8px;
@@ -168,6 +175,16 @@ button.small { padding: 5px 12px; font-size: 0.85rem; }
 .title { font-size: 1.15rem; margin: 0 0 6px; line-height: 1.4; }
 
 /* 下载页 */
+.parse-page { max-width: 920px; margin: 0 auto; }
+.parse-card { padding: 24px 26px; }
+.page-title { margin: 0 0 6px; font-size: 1.25rem; }
+.area-hint { margin: 0 0 10px; }
+.parse-input { display: block; width: 100%; min-height: 96px; line-height: 1.6; }
+.parse-actions { margin: 14px 0 4px; flex-wrap: wrap; }
+.action-hint { margin-left: 4px; }
+.parse-errors { margin: 8px 0 0; padding-left: 20px; }
+.first-hint { margin: 10px 0 0; }
+.results-toolbar { flex-wrap: wrap; }
 .opts {
   display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
   padding: 10px 0; border-top: 1px solid #f0f1f5; border-bottom: 1px solid #f0f1f5;
@@ -390,7 +407,8 @@ body[data-theme="dark"] .card,
 body[data-theme="dark"] .tasks li,
 body[data-theme="dark"] .records li { background: #1e212a; border-color: #2e323e; }
 body[data-theme="dark"] input,
-body[data-theme="dark"] select { background: #262a34; border-color: #3a3f4d; color: #dfe3ec; }
+body[data-theme="dark"] select,
+body[data-theme="dark"] textarea { background: #262a34; border-color: #3a3f4d; color: #dfe3ec; }
 body[data-theme="dark"] button { background: #2f3442; color: #dfe3ec; }
 body[data-theme="dark"] button.ghost { color: #aab1c2; border-color: #3a3f4d; }
 body[data-theme="dark"] button.ghost:hover { background: #2c3140; color: #fff; }

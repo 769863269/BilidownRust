@@ -1,11 +1,11 @@
-# Bilidown Rust — 当前状态与待办（2026-12-21）
+# Bilidown Rust — 当前状态与待办（2026-12-22）
 
 Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri 重制版。
 纯 Rust workspace（8 crates）+ Vue3/Vite + Tauri 2 GUI，Windows x64 绿色版。
 
 ## ✅ 已完成
 
-### 后端（8 crates，177 单元测试全过，`cargo test --workspace`）
+### 后端（8 crates，179 单元测试全过，`cargo test --workspace`）
 - `bili-core`：BV/av 解析、WBI 签名、配置（portable 回退）、命名模板、下载计划（单P/分P/合集）、
   错误分类 `user_error`（网络/风控/权限/磁盘满/ffmpeg 缺失/视频不存在等 → 面向用户的文案）
 - `bili-api`：gRPC + Web API 双通道、buvid3/4 指纹、扫码登录（qrcode SVG）、登录态（cookie + save_robust）；
@@ -27,9 +27,12 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
 - 持久化运行日志 `logging.rs`：配置目录 `logs/bilidown-gui.log`，2MiB 轮转；启动/解析/提交/完成/失败
   关键事件均落盘；失败任务保留原始错误链，界面展示分类后的文案
 
-### GUI（Vue3 + Tauri 2 WebView2，六个页面）
-- 下载页：粘贴 BV/av/短链（多行批量）→ 解析卡片 → 分P/合集列表（每页 10 项分页、同时最多 6 个提交并发）
-  → 画质/编码/音质选择（音质按 64K/132K/192K/杜比/Hi-Res 档位，0 = 自动最高）→ 下载
+### GUI（Vue3 + Tauri 2 WebView2，七个页面）
+- 解析页：粘贴 BV/av/短链（多行批量，支持拖入链接文字）→ 解析成功后自动跳到「解析结果」页；
+  输入与解析结果保存在 `gui/src/parseStore.ts` 的共享状态里，切页不丢失
+- 解析结果页：解析卡片 → 分P/合集列表（每页 10 项分页、同时最多 6 个提交并发）→ 画质/编码/音质选择 → 下载。
+  画质下拉默认「自动（最高画质）」（哨兵值 -1，后端强制按 auto 取当前登录态可用最高档，忽略设置页 prefer_qn），
+  另有「跟随设置」与各可用 qn；音质按 64K/132K/192K/杜比/Hi-Res 档位（0 = 自动最高）
 - 任务页：实时进度、分片/混流阶段进度、暂停/继续/取消/重试/移除记录/打开目录、详情展开；
   同一 group_id 的合集/分P 任务合并成一张可展开的**堆叠卡片**（合计进度/速度/剩余时间、状态计数、
   组级暂停/继续/取消/重试失败/打开目录/移除记录；展开后逐项操作），单视频任务保持独立卡片
@@ -40,8 +43,8 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   幂等防连点）、移除记录（不删文件、无确认框）、导出/导入
 - 工具页：手动混流（视频 + 音频 → mp4）、音视频转 MP3（ffmpeg 缺失/补处理的兜底）
 - 组件化：App.vue 只留外壳（顶栏 tab + 全局样式 + 通知条）；页面在 `gui/src/components/`
-  （DownloadPage / TasksPage / LoginPage / SettingsPage / HistoryPage / ToolsPage），
-  共享类型在 `gui/src/types.ts`，工具与全局状态在 `gui/src/shared.ts`
+  （ParsePage / ResultsPage / TasksPage / LoginPage / SettingsPage / HistoryPage / ToolsPage），
+  共享类型在 `gui/src/types.ts`，工具与全局状态在 `gui/src/shared.ts`，解析/结果两页共享状态在 `gui/src/parseStore.ts`
 - 任务队列持久化到配置目录 `tasks.json`，关窗确认；启动时恢复未完成/暂停的任务
 
 ### 打包（tools/package.ps1）
@@ -93,6 +96,16 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   展开后逐项显示 87.2 MB（E01）与 32.2 MB（E51）两个子任务；筛选切到「已暂停」显示暂无任务，
   切回「全部」恢复；点组级「移除记录（2）」成功移除两条记录、提示不删文件、磁盘文件保留；
   测试下载的文件与 history 记录已清理（恢复为 3 条既有记录）。
+- 解析独立成页 + 画质自动最高（2026-12-22）：原「下载」页拆成「解析」与「解析结果」两页（`ParsePage.vue` +
+  `ResultsPage.vue`，共享状态抽到 `parseStore.ts`；原 DownloadPage 经 git mv 改名），解析后自动跳转结果页，
+  切页/翻页后已解析卡片与画质选择保持；顶栏 tab 改为 解析 / 解析结果 / 任务 / 账号 / 设置 / 已下载 / 工具。
+  画质下拉新增并默认选中「自动（最高画质）」（`AUTO_QN = -1`）；`src-tauri/src/main.rs` 增加
+  `resolve_prefer_qn()`（<0 → 0 即 auto 最高，0 → 跟随设置 prefer_qn，>0 → 指定 qn）与 2 个单测。
+  真机验证：解析 99 集合集 BV1Zr4y1a7ta → 自动跳到解析结果页（已选 99/99、每页 10 项），第 2 页显示 E11–E20；
+  「解析」/「解析结果」切页后卡片、已选数与画质选择保持；画质下拉可选 自动（最高画质）/ 跟随设置 /
+  1080P / 720P / 480P / 360P；取消全选后只勾 E13「究 极 韭 菜！」以默认自动最高画质提交，
+  任务完成 80.9 MB / 80.9 MB，ffmpeg 探测为 1920x1080 h264 30fps + AAC 48kHz stereo（2824 kb/s），
+  确认自动最高画质生效。测试产生的任务记录、history 记录与 mp4 已清理。
 
 ## ⚠️ 已知问题 / 待办
 
@@ -122,5 +135,5 @@ Bilibili 视频下载器，原 Bilidown（C#/.NET，已停更）的 Rust + Tauri
   `http://localhost:1420`），并在 `gui/` 下 `pnpm run dev`
 - 打包：`tools\package.ps1`（需先杀 bilidown-gui 进程；脚本带 BOM）
 - 手动复制 exe 部署需 `icacls <exe> /setintegritylevel Medium`（否则 explorer 打不开）
-- 测试：`cargo test --workspace`（177 个）；前端 `cd gui && pnpm test`（vitest 28 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移/任务分组聚合）
+- 测试：`cargo test --workspace`（179 个）；前端 `cd gui && pnpm test`（vitest 35 个测试：格式化/状态文案/动作谓词/提示条/任务快照迁移/任务分组聚合/分页页码）
 - git 陷阱：`src-tauri/gen/`、`*.recovered`、`debug.log`、截图与 release 产物均不入库
