@@ -37,9 +37,6 @@ async function doParse() {
         <button class="primary" :disabled="parsing || !bvInput.trim()" @click="doParse">
           {{ parsing ? "解析中…" : "解析" }}
         </button>
-        <button v-if="cards.length > 0" class="ghost" @click="emit('parsed')">
-          查看解析结果（{{ cards.length }}）
-        </button>
         <span class="sub dim action-hint">Ctrl+Enter 快速解析 · 支持把链接文字直接拖入输入框</span>
       </div>
       <ul v-if="parseErrs.length" class="error parse-errors">

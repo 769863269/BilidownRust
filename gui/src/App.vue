@@ -89,7 +89,7 @@ watch(tab, t => {
 
     <main class="content">
       <ParsePage v-show="tab === 'parse'" ref="parsePage" @parsed="switchTab('results')" @open-settings="switchTab('settings')" />
-      <ResultsPage v-show="tab === 'results'" @submitted="switchTab('tasks')" @open-settings="switchTab('settings')" @go-parse="switchTab('parse')" />
+      <ResultsPage v-show="tab === 'results'" @submitted="switchTab('tasks')" />
       <TasksPage v-show="tab === 'tasks'" />
       <LoginPage v-show="tab === 'login'" ref="loginPage" />
       <SettingsPage v-show="tab === 'settings'" ref="settingsPage" />

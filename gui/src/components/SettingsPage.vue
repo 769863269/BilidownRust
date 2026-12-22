@@ -172,7 +172,6 @@ async function saveKeys(keys: string[]) {
   }
 }
 
-function saveSetting(key: string) { saveKeys([key]); }
 function saveAllDirty() { saveKeys(dirtyKeys.value); }
 
 /* 恢复默认：后端保留登录态，其余配置回到默认值；立即重载界面。 */
@@ -304,12 +303,6 @@ defineExpose({ loadSettings });
               />
             </div>
 
-            <button
-              class="primary small"
-              :disabled="!dirtyKeys.includes(key) || saving"
-              :style="{ visibility: dirtyKeys.includes(key) ? 'visible' : 'hidden' }"
-              @click="saveSetting(key)"
-            >保存</button>
           </div>
         </template>
 
@@ -322,12 +315,6 @@ defineExpose({ loadSettings });
             <div class="setting-input">
               <input :id="'set-' + key" :value="drafts[key]" @input="onInput(key, $event)" />
             </div>
-            <button
-              class="primary small"
-              :disabled="!dirtyKeys.includes(key) || saving"
-              :style="{ visibility: dirtyKeys.includes(key) ? 'visible' : 'hidden' }"
-              @click="saveSetting(key)"
-            >保存</button>
           </div>
         </template>
         <p v-else-if="group.title === '下载引擎' && !allKeys.includes('engine') && !allKeys.includes('ffmpeg_path') && extraKeys.length === 0" class="dim sub">

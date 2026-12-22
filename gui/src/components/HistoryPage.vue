@@ -150,7 +150,6 @@ defineExpose({ loadHistory });
 
     <div v-if="historyError && !history" class="card state-card">
       <p class="error">读取历史失败：{{ historyError }}</p>
-      <button class="primary" @click="loadHistory">重试</button>
     </div>
     <p v-else-if="historyLoading && !history" class="sub">加载中…</p>
     <p v-else-if="!history?.records.length" class="empty">暂无下载记录</p>

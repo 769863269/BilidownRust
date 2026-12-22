@@ -9,7 +9,7 @@ import {
   submitTotal, submitting, toggleAll, toggleItem, totalSelected,
 } from "../parseStore";
 
-const emit = defineEmits<{ submitted: []; openSettings: []; goParse: [] }>();
+const emit = defineEmits<{ submitted: [] }>();
 
 async function onSubmit() {
   const ok = await submitDownloads();
@@ -21,13 +21,11 @@ async function onSubmit() {
   <section>
     <div v-if="cards.length === 0" class="card state-card">
       <p class="sub dim">还没有解析结果。先在「解析」页粘贴 BV 号或链接进行解析。</p>
-      <button class="primary" @click="emit('goParse')">去解析</button>
     </div>
 
     <div v-if="cards.length > 0" class="row results-toolbar">
       <span class="sub dim">共解析 {{ cards.length }} 条链接，已选 {{ totalSelected }} 项</span>
       <span class="spacer" />
-      <button class="ghost small" @click="emit('goParse')">继续解析</button>
       <button
         class="primary"
         :disabled="totalSelected === 0 || submitting"
@@ -82,14 +80,6 @@ async function onSubmit() {
         </label>
         <span class="spacer" />
         <span class="count">已选 {{ cardCheckedCount(card) }} / {{ card.info.total_items }} 项</span>
-        <button
-          v-if="cards.length === 1"
-          class="primary"
-          :disabled="cardCheckedCount(card) === 0 || submitting"
-          @click="onSubmit"
-        >
-          {{ submitting ? `提交中 ${submitDone}/${submitTotal}…` : "下载所选" }}
-        </button>
       </div>
 
       <ul :class="['items', { loading: isPageLoading(card) }]">
